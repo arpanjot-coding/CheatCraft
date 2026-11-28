@@ -1,8 +1,14 @@
 @echo off
 cd /d "%~dp0"
-if not exist .venv\Scripts\pythonw.exe (
-  echo Run Setup.cmd first.
-  pause
-  exit /b 1
+if exist .venv\Scripts\pythonw.exe (
+  start "" .venv\Scripts\pythonw.exe app.py
+  exit /b 0
 )
-start "" .venv\Scripts\pythonw.exe app.py
+where pythonw >nul 2>&1
+if %errorlevel% equ 0 (
+  start "" pythonw.exe app.py
+  exit /b 0
+)
+echo Run Setup.cmd first or install Python 3.11+ with dependencies.
+pause
+exit /b 1
