@@ -78,6 +78,11 @@ class MemoryTests(unittest.TestCase):
         s.call("sample_change", command="damage")
         self.assertEqual(s.call("refine", mode="changed")["matches"], 1)
         self.assertEqual(s.call("refine", mode="changed")["matches"], 0)
+        # Undo restores previous 1 match and not_equal filters out target value
+        restored = s.call("undo_scan")
+        self.assertEqual(restored["matches"], 1)
+        self.assertEqual(s.call("refine", value="999", mode="not_equal")["matches"], 1)
+        self.assertEqual(s.call("refine", value="130", mode="not_equal")["matches"], 0)
 
     def test_cancelled_refinement_preserves_baseline(self):
         s, i = self.s, self.info
@@ -307,7 +312,9 @@ class MemoryTests(unittest.TestCase):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertEqual(len(names), 25)
+                    self.assertEqual(len(names), 27)
+                    self.assertIn("probe_processes", names)
+                    self.assertIn("undo_scan", names)
                     self.assertIn("list_processes", names)
                     self.assertIn("write_memory", names)
                     self.assertIn("write_bytes", names)
@@ -420,6 +427,19 @@ class MemoryTests(unittest.TestCase):
         self.assertFalse(s.call("debug_status")["attached"])
         # Target process must still be alive and responsive after debugger detach
         self.assertEqual(s.call("sample_change", command="reset")["health"], 137)
+
+    def test_auto_scan_and_v8_smi(self):
+        s, i = self.s, self.info
+        # Auto-scan finds int32 health (137) and uint32 coins (42) and float32 speed (3.5)
+        r = s.call("scan", kind="auto", value="137", start=i["start"], end=i["end"])
+        self.assertIn(hex(i["health"]), [x["address"] for x in r["results"]])
+        self.assertEqual(s.hit_kinds[i["health"]], "int32")
+        s.call("sample_change", command="damage")
+        self.assertEqual(s.call("refine", value="130", mode="equal")["matches"], 1)
+        # V8 SMI encodes n as n * 2 (coins=42 -> v8_smi value 21)
+        s.call("write", address=hex(i["coins"]), kind="v8_smi", value="21")
+        self.assertEqual(s.process.value(i["coins"], "int32"), 42)
+        self.assertEqual(s.process.value(i["coins"], "v8_smi"), 21)
 
 
 if __name__ == "__main__":

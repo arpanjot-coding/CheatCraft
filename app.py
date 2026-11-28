@@ -154,7 +154,12 @@ class App(DesktopView):
             self.proc_map = {}
             for r in rows:
                 base = f"{r['name'] or '<system>'}  ·  {r['pid']}"
-                label = f"★ {base}  —  {r['title'][:45]}" if r.get("title") else base
+                if r.get("title"):
+                    label = f"★ {base}  —  {r['title'][:45]}"
+                elif r.get("role"):
+                    label = f"{base}  [{r['role']} · {r.get('rss_mb', 0):.0f} MB]"
+                else:
+                    label = base
                 self.proc_map[label] = r["pid"]
             self.filter_processes()
 
@@ -236,10 +241,16 @@ class App(DesktopView):
             self.show_error("Use decimal or 0x-prefixed hexadecimal range addresses.")
 
     def watch_selected(self):
-        selection = self.results.selection()
-        if selection:
-            a, kind, _ = self.results.item(selection[0], "values")
-            self.run("watch", address=a, kind=kind, label=self.label.get())
+        row = self.selected(self.results)
+        if row:
+            self.run("watch", address=row["address"], kind=row["type"], label=self.label.get())
+
+    def undo_scan(self):
+        def done(result):
+            self.fill(self.results, result["results"])
+            self.status.set(f"Restored {result['matches']:,} previous candidates")
+
+        self.run("undo_scan", done)
 
     def watch_manual(self):
         self.run(

@@ -18,22 +18,34 @@ def session_status() -> dict:
 
 @mcp.tool()
 def list_processes() -> list:
-    """List running Windows processes (windowed apps first with their window titles)."""
+    """List running Windows processes (windowed apps and browser tabs first with RAM & role)."""
     return remote("processes")
+
+
+@mcp.tool()
+def probe_processes(value: str, kind: str = "auto", name_filter: str = "chrome") -> list:
+    """Probe matching processes (e.g. Chrome tabs) to find which PID(s) contain a target value."""
+    return remote("probe_processes", value=value, kind=kind, name_filter=name_filter)
 
 
 @mcp.tool()
 def search_memory(
     kind: str, value: str, start: int = 0, end: int = 0x7FFFFFFF0000, budget_mb: int = 0
 ) -> dict:
-    """Start an exact aligned search (int32, uint32, int64, float32, float64). budget_mb=0 scans all readable memory; max 10,000 matches. Addresses are decimal integers."""
+    """Start an exact aligned search (auto, int32, uint32, int64, float32, float64, v8_smi). budget_mb=0 scans all readable memory; max 250,000 matches."""
     return remote("scan", kind=kind, value=value, start=start, end=end, budget_mb=budget_mb)
 
 
 @mcp.tool()
 def refine_memory(value: str = "", mode: str = "equal") -> dict:
-    """Refine candidates by equal, changed, unchanged, increased or decreased. Comparisons use the last successful scan's observations; only equal uses value. Successful refinement advances the baseline. Cancellation preserves prior candidates."""
+    """Refine candidates by equal, not_equal, changed, unchanged, increased or decreased. Only equal (and optional not_equal) use value. Successful refinement advances the baseline."""
     return remote("refine", value=value, mode=mode)
+
+
+@mcp.tool()
+def undo_scan() -> dict:
+    """Restore the previous candidate set and baseline (undo last scan or refinement)."""
+    return remote("undo_scan")
 
 
 @mcp.tool()

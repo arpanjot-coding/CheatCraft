@@ -64,6 +64,9 @@ class DesktopView:
             values = tuple(str(row.get(c, "")) for c in tree["columns"])
             tags = ["odd" if index % 2 else "even"]
             if row.get("state") == "changed" or (
+                tree is getattr(self, "results", None)
+                and str(row.get("value", "")) != str(row.get("previous", ""))
+            ) or (
                 tree is getattr(self, "watches", None)
                 and key in previous
                 and values != previous[key]
@@ -149,7 +152,7 @@ class DesktopView:
         self.metrics[2].set(
             "Complete" if scan and scan.get("complete") else "Partial" if scan else "Not scanned"
         )
-        if s["revision"] != self.view_revision:
+        if s["revision"] != self.view_revision or (0 < len(view["results"]) <= 200):
             self.fill(self.results, view["results"])
             self.view_revision = s["revision"]
         self.fill(self.watches, view["watches"])
@@ -205,6 +208,7 @@ class DesktopView:
         rules = {
             "scan": idle and alive,
             "refine": idle and alive and bool(s["matches"]),
+            "undo_scan": idle and alive and bool(s.get("can_undo")),
             "watch_selected": idle and alive and bool(self.results.selection()),
             "disasm_result": idle and alive and bool(self.results.selection()),
             "watch_manual": idle and alive,
@@ -237,7 +241,13 @@ class DesktopView:
         }
         for key, b in self.buttons.items():
             b.configure(state="normal" if rules.get(key, idle) else "disabled")
-        self.buttons["refine"].configure(text=f"Refine {s.get('type', 'int32')} candidates")
+        self.buttons["refine"].configure(
+            text=f"Next scan ({s.get('type', 'int32')})",
+            style="Accent.TButton" if s["matches"] else "TButton",
+        )
+        self.buttons["scan"].configure(
+            style="TButton" if s["matches"] else "Accent.TButton",
+        )
 
     def selected(self, tree):
         items = tree.selection()

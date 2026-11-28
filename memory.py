@@ -11,6 +11,8 @@ from ctypes import wintypes as W
 import psutil
 
 TYPES = {"int32": "i", "uint32": "I", "int64": "q", "float32": "f", "float64": "d"}
+ALL_TYPES = ("int32", "uint32", "int64", "float32", "float64", "v8_smi")
+AUTO_SCAN_TYPES = ("int32", "float64", "float32", "int64", "v8_smi")
 
 k = C.WinDLL("kernel32", use_last_error=True)
 u32 = C.WinDLL("user32", use_last_error=True)
@@ -241,22 +243,73 @@ def _window_titles() -> dict[int, str]:
     return titles
 
 
+_BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
+
+
+def _browser_role(name: str, cmdline: list | None) -> str:
+    if name.lower() not in _BROWSER_EXES or not cmdline:
+        return ""
+    for arg in cmdline:
+        if arg.startswith("--type="):
+            t = arg[7:]
+            return {
+                "renderer": "Tab",
+                "gpu-process": "GPU",
+                "utility": "Utility",
+                "crashpad-handler": "Crashpad",
+            }.get(t, t.title())
+    return "Browser"
+
+
 def processes():
     titles = _window_titles()
     rows = []
-    for p in psutil.process_iter(["pid", "name"]):
+    for p in psutil.process_iter(["pid", "name", "cmdline", "memory_info"]):
         info = p.info
         pid = info["pid"]
         name = info.get("name") or ""
         title = titles.get(pid, "")
-        rows.append({"pid": pid, "name": name, "title": title})
+        role = _browser_role(name, info.get("cmdline"))
+        mem = info.get("memory_info")
+        rss_mb = round(mem.rss / 1048576, 1) if mem else 0.0
+        rows.append(
+            {"pid": pid, "name": name, "title": title, "role": role, "rss_mb": rss_mb}
+        )
     return sorted(
         rows,
-        key=lambda r: (0 if r["title"] else (1 if r["name"] else 2), r["name"].lower(), r["pid"]),
+        key=lambda r: (
+            0 if r["title"] else (1 if r["role"] == "Tab" else (2 if r["name"] else 3)),
+            -r["rss_mb"] if r["role"] == "Tab" else 0,
+            r["name"].lower(),
+            r["pid"],
+        ),
     )
 
 
+def type_size(kind: str) -> int:
+    if kind == "v8_smi":
+        return 4
+    if kind in TYPES:
+        return struct.calcsize(TYPES[kind])
+    raise ValueError("Unsupported value type: " + str(kind))
+
+
 def pack(kind, value):
+    if kind == "auto":
+        for candidate in AUTO_SCAN_TYPES:
+            try:
+                return pack(candidate, value)
+            except ValueError:
+                continue
+        raise ValueError("Enter a valid numeric value.")
+    if kind == "v8_smi":
+        try:
+            n = int(value)
+            if n < -(2**30) or n >= 2**30:
+                raise OverflowError("V8 SMI out of 31-bit signed range")
+            return struct.pack("<i", n * 2)
+        except (ValueError, OverflowError, struct.error) as e:
+            raise ValueError("Enter a valid integer within 31-bit V8 SMI range.") from e
     if kind not in TYPES:
         raise ValueError("Unsupported value type: " + str(kind))
     try:
@@ -269,6 +322,8 @@ def pack(kind, value):
 
 
 def unpack(kind, data):
+    if kind == "v8_smi":
+        return struct.unpack("<i", data)[0] >> 1
     return struct.unpack("<" + TYPES[kind], data)[0]
 
 
@@ -377,11 +432,11 @@ class Process:
         return disassemble_bytes(data, address, max_insns)
 
     def value(self, address, kind):
-        if kind not in TYPES:
+        if kind not in ALL_TYPES:
             raise ValueError("Unsupported value type: " + str(kind))
         if address < 0 or address >= 0x7FFFFFFF0000:
             raise ValueError("Address is outside the supported application address space.")
-        return unpack(kind, self.read(address, struct.calcsize(TYPES[kind])))
+        return unpack(kind, self.read(address, type_size(kind)))
 
     def regions(self, start=0, end=0x7FFFFFFF0000):
         self.alive()
@@ -412,13 +467,27 @@ class Process:
         start=0,
         end=0x7FFFFFFF0000,
         budget=None,
-        cap=10000,
+        cap=250000,
         cancel=None,
         progress=None,
         observed=None,
+        hit_kinds=None,
     ):
-        needle = pack(kind, value)
-        hits, scanned, skipped = [], 0, 0
+        if kind == "auto":
+            needles = []
+            for knd in AUTO_SCAN_TYPES:
+                try:
+                    needles.append((knd, pack(knd, value)))
+                except ValueError:
+                    pass
+            if not needles:
+                raise ValueError("Enter a valid numeric value.")
+            max_needle = max(len(nd) for _, nd in needles)
+        else:
+            needles = [(kind, pack(kind, value))]
+            max_needle = len(needles[0][1])
+
+        hits, seen, scanned, skipped = [], set(), 0, 0
         started = time.monotonic()
         limit_bytes = budget if (budget is not None and budget > 0) else None
 
@@ -442,7 +511,7 @@ class Process:
                 n = min(1024 * 1024, size - offset, remaining_budget)
                 address = base + offset
                 try:
-                    data = self.read(address, min(n + len(needle) - 1, size - offset))
+                    data = self.read(address, min(n + max_needle - 1, size - offset))
                     blocks = [(address, data, n)]
                 except OSError:
                     # A decommitted/protected page must not hide readable neighbours.
@@ -453,7 +522,7 @@ class Process:
                             return hits, stats("cancelled")
                         length = min(4096 - cursor % 4096, address + n - cursor)
                         read_length = min(
-                            length + len(needle) - 1, 4096 - cursor % 4096, base + size - cursor
+                            length + max_needle - 1, 4096 - cursor % 4096, base + size - cursor
                         )
                         try:
                             blocks.append((cursor, self.read(cursor, read_length), length))
@@ -461,16 +530,22 @@ class Process:
                             skipped += length
                         cursor += length
                 for block_address, data, limit in blocks:
-                    pos = data.find(needle)
-                    while pos >= 0 and pos < limit:
-                        if (block_address + pos) % len(needle) == 0:
-                            hits.append(block_address + pos)
-                            if observed is not None:
-                                observed[block_address + pos] = data[pos : pos + len(needle)]
-                            if len(hits) >= cap:
-                                scanned += n
-                                return hits, stats("result cap")
-                        pos = data.find(needle, pos + 1)
+                    for matched_kind, needle in needles:
+                        nlen = len(needle)
+                        pos = data.find(needle)
+                        while pos >= 0 and pos < limit:
+                            hit_addr = block_address + pos
+                            if hit_addr % nlen == 0 and hit_addr not in seen:
+                                seen.add(hit_addr)
+                                hits.append(hit_addr)
+                                if hit_kinds is not None:
+                                    hit_kinds[hit_addr] = matched_kind
+                                if observed is not None:
+                                    observed[hit_addr] = data[pos : pos + nlen]
+                                if len(hits) >= cap:
+                                    scanned += n
+                                    return hits, stats("result cap")
+                            pos = data.find(needle, pos + 1)
                 scanned += n
                 offset += n
                 if progress is not None:

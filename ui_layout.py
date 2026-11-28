@@ -6,7 +6,7 @@ from pathlib import Path
 from tkinter import ttk
 
 from backend import HOME
-from memory import TYPES
+from memory import ALL_TYPES, TYPES
 from serialization import dumps
 from version import VERSION
 
@@ -246,13 +246,16 @@ def build(app):
     candidates = tk.Frame(search, bg=CARD, padx=14, pady=14)
     candidates.grid(row=0, column=0, sticky="nsew", padx=(0, 13))
     label(candidates, "Candidate addresses", 13, bold=True).pack(anchor="w")
-    label(candidates, "Values observed at scan time · first 1,000 shown", 9, MUTED).pack(
-        anchor="w", pady=(4, 12)
-    )
+    label(
+        candidates,
+        "Live values shown when <= 200 matches · changed values highlighted · first 1,000 shown",
+        9,
+        MUTED,
+    ).pack(anchor="w", pady=(4, 12))
     a.results = table(
         candidates,
-        ("address", "type", "value"),
-        empty="No candidates yet\nAttach a process and run an exact search.",
+        ("address", "type", "value", "previous"),
+        empty="No candidates yet\nAttach a process and run First scan.",
     )
     bar = tk.Frame(candidates, bg=CARD)
     bar.pack(fill="x", pady=(12, 0))
@@ -267,22 +270,25 @@ def build(app):
     inspector = tk.Frame(search, bg=CARD, padx=16, pady=13)
     inspector.grid(row=0, column=1, sticky="nsew")
     label(inspector, "Scan configuration", 13, bold=True).pack(anchor="w")
-    field(inspector, "Value type", a.kind, list(TYPES))
-    a.value_entry = field(inspector, "Exact value", a.value)
+    field(inspector, "Value type", a.kind, ["auto", *ALL_TYPES])
+    a.value_entry = field(inspector, "Target value", a.value)
     field(
         inspector,
-        "Refinement mode",
+        "Next scan mode",
         a.refine_mode,
-        ["equal", "changed", "unchanged", "increased", "decreased"],
+        ["equal", "not_equal", "changed", "unchanged", "increased", "decreased"],
     )
-    button(inspector, "New exact search", lambda: a.search(False), "scan", True).pack(
+    button(inspector, "First scan (New search)", lambda: a.search(False), "scan", True).pack(
         fill="x", pady=(13, 6)
     )
-    button(inspector, "Refine candidates", lambda: a.search(True), "refine").pack(fill="x")
+    button(inspector, "Next scan (Refine)", lambda: a.search(True), "refine").pack(
+        fill="x", pady=(0, 6)
+    )
+    button(inspector, "Undo scan", a.undo_scan, "undo_scan").pack(fill="x")
     field(inspector, "Range start", a.start)
     field(inspector, "Range end (exclusive)", a.end)
     field(inspector, "Max scan (MiB, 0 = all memory)", a.budget_mb)
-    label(inspector, "Aligned reads · 0 = full memory\n10,000 candidates maximum", 8, MUTED).pack(
+    label(inspector, "Aligned reads · 0 = full memory\n250,000 candidates maximum", 8, MUTED).pack(
         anchor="w", pady=(11, 0)
     )
     # The value also starts a NEW exact scan, regardless of refinement mode.
@@ -306,7 +312,7 @@ def build(app):
         )
     label(bar, "Type", 9, MUTED).grid(row=0, column=2, sticky="w", pady=(0, 5))
     ttk.Combobox(
-        bar, textvariable=a.watch_kind, values=list(TYPES), state="readonly", width=10
+        bar, textvariable=a.watch_kind, values=list(ALL_TYPES), state="readonly", width=10
     ).grid(row=1, column=2, padx=(0, 8))
     button(bar, "Add watch", a.watch_manual, "watch_manual", True).grid(row=1, column=3)
     a.watches = table(

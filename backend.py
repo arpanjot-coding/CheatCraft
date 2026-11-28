@@ -33,11 +33,13 @@ class Session:
         self.lock = threading.RLock()
         self.process = None
         self.hits = []
+        self.hit_kinds = {}
         self.kind = "int32"
         self.watches = {}
         self.snapshots = {}
         self.audit = []
         self.baseline = {}
+        self.history = []
         self.cancel = threading.Event()
         self.progress = {"active": False}
         self.revision = 0
@@ -103,7 +105,9 @@ class Session:
             self.process.close()
         self.process = new
         self.hits, self.watches, self.snapshots = [], {}, {}
+        self.hit_kinds = {}
         self.baseline = {}
+        self.history = []
         self.last_scan = None
         return self.do_status()
 
@@ -114,7 +118,9 @@ class Session:
             self.process.close()
         self.process = None
         self.hits, self.watches, self.snapshots = [], {}, {}
+        self.hit_kinds = {}
         self.baseline = {}
+        self.history = []
         self.last_scan = None
         return self.do_status()
 
@@ -140,6 +146,7 @@ class Session:
             "can_write": bool(self.process and self.process.can_write),
             "is_admin": is_admin(),
             "debug_privilege": enable_debug_privilege(),
+            "can_undo": bool(self.history),
             "revision": self.revision,
             "scan": copy.deepcopy(self.last_scan),
             "audit": copy.deepcopy(self.audit[-30:]),
@@ -148,7 +155,7 @@ class Session:
     def do_overview(self):
         return {
             "status": self.do_status(),
-            "results": self.rows(self.hits[:1000], observed=True),
+            "results": self.rows(self.hits[:1000], observed=len(self.hits) > 200),
             "watches": self.do_watches(),
             "freezes": self.do_freezes(),
             "debug": self.debugger.status(),
@@ -192,6 +199,7 @@ class Session:
             raise RuntimeError("The desktop session is closing.")
         self.progress = {"active": True, "operation": "search", "bytes": 0, "matches": 0}
         observed = {}
+        hit_kinds = {}
         try:
             hits, stats = p.search(
                 kind,
@@ -201,6 +209,7 @@ class Session:
                 budget=budget,
                 cancel=self.cancel,
                 observed=observed,
+                hit_kinds=hit_kinds,
                 progress=lambda r: setattr(
                     self, "progress", {**r, "active": True, "operation": "search"}
                 ),
@@ -212,10 +221,15 @@ class Session:
             return {
                 "stats": stats,
                 "matches": len(self.hits),
-                "results": self.rows(self.hits[:1000]),
+                "results": self.rows(self.hits[:1000], observed=len(self.hits) > 200),
                 "preserved_previous": True,
             }
-        self.kind, self.hits = kind, hits
+        if self.hits:
+            self.history.append(
+                (self.kind, self.hits, self.hit_kinds, self.baseline, self.last_scan)
+            )
+            self.history = self.history[-5:]
+        self.kind, self.hits, self.hit_kinds = kind, hits, hit_kinds
         self.baseline = observed
         self.last_scan = {
             "kind": kind,
@@ -224,31 +238,45 @@ class Session:
             "end": hex(end),
             **stats,
         }
-        return {"stats": stats, "matches": len(hits), "results": self.rows(hits[:1000])}
+        return {
+            "stats": stats,
+            "matches": len(hits),
+            "results": self.rows(hits[:1000], observed=len(hits) > 200),
+        }
 
     def rows(self, addresses, observed=False):
         rows = []
         for a in addresses:
+            knd = self.hit_kinds.get(a, self.kind)
+            prev_raw = self.baseline.get(a)
+            previous = unpack(knd, prev_raw) if prev_raw is not None else ""
             try:
                 value = (
-                    unpack(self.kind, self.baseline[a])
-                    if observed
-                    else self.require().value(a, self.kind)
+                    previous
+                    if observed and prev_raw is not None
+                    else self.require().value(a, knd)
                 )
             except (OSError, RuntimeError):
                 value = "unreadable"
-            rows.append({"address": hex(a), "value": value, "type": self.kind})
+            rows.append(
+                {"address": hex(a), "value": value, "previous": previous, "type": knd}
+            )
         return rows
 
     def do_refine(self, value="", mode="equal"):
         p = self.require()
-        if mode not in {"equal", "changed", "unchanged", "increased", "decreased"}:
+        if mode not in {"equal", "not_equal", "changed", "unchanged", "increased", "decreased"}:
             raise ValueError(
-                "Refinement mode must be equal, changed, unchanged, increased, or decreased."
+                "Refinement mode must be equal, not_equal, changed, unchanged, increased, or decreased."
             )
         if not self.baseline:
             raise ValueError("Run an exact search before refining candidates.")
-        expected = pack(self.kind, value) if mode == "equal" else None
+        need_val = mode == "equal" or (mode == "not_equal" and str(value).strip() != "")
+        packed_expected = {}
+        if need_val:
+            # Validate at least for single-type or check each active kind lazily
+            if self.kind != "auto":
+                packed_expected[self.kind] = pack(self.kind, value)
         self.cancel.clear()
         if self.shutdown.is_set():
             raise RuntimeError("The desktop session is closing.")
@@ -258,34 +286,48 @@ class Session:
             "processed": 0,
             "total": len(self.hits),
         }
-        hits, observed, skipped = [], {}, 0
+        hits, hit_kinds, observed, skipped = [], {}, {}, 0
         try:
             for index, a in enumerate(self.hits):
                 if self.cancel.is_set():
                     return {
                         "matches": len(self.hits),
-                        "results": self.rows(self.hits[:1000]),
+                        "results": self.rows(self.hits[:1000], observed=len(self.hits) > 200),
                         "stats": {"reason": "cancelled", "complete": False},
                         "preserved_previous": True,
                     }
                 try:
+                    knd = self.hit_kinds.get(a, self.kind)
                     before = self.baseline[a]
                     now = p.read(a, len(before))
+                    expected = None
+                    if need_val:
+                        if knd not in packed_expected:
+                            try:
+                                packed_expected[knd] = pack(knd, value)
+                            except ValueError:
+                                packed_expected[knd] = None
+                        expected = packed_expected[knd]
                     keep = (
-                        (mode == "equal" and now == expected)
+                        (mode == "equal" and expected is not None and now == expected)
+                        or (
+                            mode == "not_equal"
+                            and (now != expected if expected is not None else now != before)
+                        )
                         or (mode == "changed" and now != before)
                         or (mode == "unchanged" and now == before)
                         or (
                             mode == "increased"
-                            and unpack(self.kind, now) > unpack(self.kind, before)
+                            and unpack(knd, now) > unpack(knd, before)
                         )
                         or (
                             mode == "decreased"
-                            and unpack(self.kind, now) < unpack(self.kind, before)
+                            and unpack(knd, now) < unpack(knd, before)
                         )
                     )
                     if keep:
                         hits.append(a)
+                        hit_kinds[a] = knd
                         observed[a] = now
                 except OSError:
                     skipped += 1
@@ -295,11 +337,16 @@ class Session:
         if self.cancel.is_set():
             return {
                 "matches": len(self.hits),
-                "results": self.rows(self.hits[:1000]),
+                "results": self.rows(self.hits[:1000], observed=len(self.hits) > 200),
                 "stats": {"reason": "cancelled", "complete": False},
                 "preserved_previous": True,
             }
+        self.history.append(
+            (self.kind, self.hits, self.hit_kinds, self.baseline, self.last_scan)
+        )
+        self.history = self.history[-5:]
         self.hits = hits
+        self.hit_kinds = hit_kinds
         self.baseline = observed
         if self.last_scan:
             self.last_scan = {
@@ -309,7 +356,7 @@ class Session:
             }
         return {
             "matches": len(hits),
-            "results": self.rows(hits[:1000]),
+            "results": self.rows(hits[:1000], observed=len(hits) > 200),
             "stats": {
                 "reason": "finished",
                 "complete": skipped == 0,
@@ -317,6 +364,65 @@ class Session:
                 "mode": mode,
             },
         }
+
+    def do_undo_scan(self):
+        """Restore the previous candidate set and baseline."""
+        if not self.history:
+            raise ValueError("No previous scan available to undo.")
+        self.kind, self.hits, self.hit_kinds, self.baseline, self.last_scan = self.history.pop()
+        return {
+            "matches": len(self.hits),
+            "results": self.rows(self.hits[:1000], observed=len(self.hits) > 200),
+            "stats": copy.deepcopy(self.last_scan) or {"reason": "restored", "complete": True},
+        }
+
+    def do_probe_processes(self, value, kind="auto", name_filter="chrome", max_procs=25):
+        """Read-only probe across matching processes to find which PID(s) hold a value."""
+        pack(kind, value)
+        q = (name_filter or "").strip().lower()
+        my_pid = os.getpid()
+        candidates = [
+            r for r in processes()
+            if r["pid"] != my_pid and (not q or q in (r["name"] or "").lower())
+        ][: int(max_procs)]
+        results = []
+        for r in candidates:
+            proc = None
+            try:
+                proc = Process(r["pid"])
+                hk = {}
+                hits, stats = proc.search(kind, value, cap=5000, hit_kinds=hk)
+                by_type = {}
+                for a in hits:
+                    knd = hk.get(a, kind)
+                    by_type[knd] = by_type.get(knd, 0) + 1
+                results.append(
+                    {
+                        "pid": r["pid"],
+                        "name": r["name"],
+                        "role": r.get("role", ""),
+                        "rss_mb": r.get("rss_mb", 0),
+                        "matches": len(hits),
+                        "by_type": by_type,
+                        "bytes_scanned": stats["bytes"],
+                        "skipped_bytes": stats["skipped_bytes"],
+                    }
+                )
+            except Exception as e:
+                results.append(
+                    {
+                        "pid": r["pid"],
+                        "name": r["name"],
+                        "role": r.get("role", ""),
+                        "rss_mb": r.get("rss_mb", 0),
+                        "matches": 0,
+                        "error": str(e),
+                    }
+                )
+            finally:
+                if proc is not None:
+                    proc.close()
+        return sorted(results, key=lambda x: (-x["matches"], -x["rss_mb"]))
 
     def do_watch(self, address, kind, label="value"):
         a = int(address, 0) if isinstance(address, str) else int(address)
@@ -599,8 +705,10 @@ def start_bridge(session, config_path=CONFIG):
     allowed = {
         "status",
         "processes",
+        "probe_processes",
         "scan",
         "refine",
+        "undo_scan",
         "watch",
         "watches",
         "snapshot",
