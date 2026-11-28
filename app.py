@@ -154,16 +154,57 @@ class App(DesktopView):
             self.proc_map = {}
             for r in rows:
                 base = f"{r['name'] or '<system>'}  ·  {r['pid']}"
+                role = r.get("role")
                 if r.get("title"):
                     label = f"★ {base}  —  {r['title'][:45]}"
-                elif r.get("role"):
-                    label = f"{base}  [{r['role']} · {r.get('rss_mb', 0):.0f} MB]"
+                elif role == "Active Tab":
+                    label = f"★ {base}  [Active Tab · {r.get('rss_mb', 0):.0f} MB · {r.get('live_cpu', 0):.1f}% CPU]"
+                elif role:
+                    label = f"{base}  [{role} · {r.get('rss_mb', 0):.0f} MB]"
                 else:
                     label = base
                 self.proc_map[label] = r["pid"]
             self.filter_processes()
 
         self.run("processes", done)
+
+    def find_tab(self):
+        val = self.value.get().strip()
+        flt = self.process_filter.get().strip() or "chrome"
+        if not val:
+            # Select top Active Tab directly
+            for label in self.proc_map:
+                if "[Active Tab" in label and flt.lower() in label.lower():
+                    self.process_box.set(label)
+                    self.update_controls()
+                    self.status.set(f"Selected {label} — click Attach")
+                    return
+            self.show_error("Enter Target value first to probe tabs, or click Refresh.")
+            return
+
+        def done(results):
+            best = next((r for r in results if r.get("matches", 0) > 0), None)
+            if not best:
+                self.show_error(f"No matching '{flt}' tab found holding {val}.")
+                return
+            for label, pid in self.proc_map.items():
+                if pid == best["pid"]:
+                    self.process_box.set(label)
+                    break
+            self.update_controls()
+            self.status.set(
+                f"Best match: PID {best['pid']} ({best['matches']} hits: {best.get('by_type', {})}) — attaching..."
+            )
+            self.root.after(20, lambda: self.run("attach", self.attached, pid=best["pid"]))
+
+        self.run(
+            "probe_processes",
+            done,
+            value=val,
+            kind=self.kind.get(),
+            name_filter=flt,
+            max_procs=12,
+        )
 
     def filter_processes(self):
         query = self.process_filter.get().strip().lower()

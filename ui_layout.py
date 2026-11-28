@@ -185,9 +185,10 @@ def build(app):
     ttk.Checkbutton(
         controls, text="Apps only", variable=a.apps_only, command=a.filter_processes
     ).grid(row=0, column=3, padx=(0, 8))
-    button(controls, "Refresh", a.refresh_processes, "refresh").grid(row=0, column=4, padx=(0, 8))
-    button(controls, "Attach", a.attach, "attach", True).grid(row=0, column=5)
-    button(controls, "Detach", a.detach, "detach").grid(row=0, column=6, padx=(8, 0))
+    button(controls, "Find Tab", a.find_tab, "find_tab").grid(row=0, column=4, padx=(0, 8))
+    button(controls, "Refresh", a.refresh_processes, "refresh").grid(row=0, column=5, padx=(0, 8))
+    button(controls, "Attach", a.attach, "attach", True).grid(row=0, column=6)
+    button(controls, "Detach", a.detach, "detach").grid(row=0, column=7, padx=(8, 0))
     metrics = tk.Frame(main, bg=BG)
     metrics.grid(row=2, column=0, sticky="ew", pady=13)
     for i, (title, hint) in enumerate(

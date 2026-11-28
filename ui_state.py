@@ -224,6 +224,7 @@ class DesktopView:
             "compare": idle and alive and bool(v["snapshots"]),
             "attach": idle and self.process_box.get() in self.proc_map,
             "detach": idle and bool(s.get("pid")),
+            "find_tab": idle,
             "delete_snapshot": idle and bool(v["snapshots"]),
             "disassemble": idle and alive,
             "debug_attach": idle and alive and not dbg_attached,

@@ -382,8 +382,11 @@ class Session:
         q = (name_filter or "").strip().lower()
         my_pid = os.getpid()
         candidates = [
-            r for r in processes()
-            if r["pid"] != my_pid and (not q or q in (r["name"] or "").lower())
+            r
+            for r in processes()
+            if r["pid"] != my_pid
+            and (not q or q in (r["name"] or "").lower())
+            and r.get("role") not in {"Extension", "GPU", "Utility", "Crashpad"}
         ][: int(max_procs)]
         results = []
         for r in candidates:

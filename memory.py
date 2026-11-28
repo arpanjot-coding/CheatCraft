@@ -249,6 +249,8 @@ _BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.
 def _browser_role(name: str, cmdline: list | None) -> str:
     if name.lower() not in _BROWSER_EXES or not cmdline:
         return ""
+    if "--extension-process" in cmdline:
+        return "Extension"
     for arg in cmdline:
         if arg.startswith("--type="):
             t = arg[7:]
@@ -264,7 +266,8 @@ def _browser_role(name: str, cmdline: list | None) -> str:
 def processes():
     titles = _window_titles()
     rows = []
-    for p in psutil.process_iter(["pid", "name", "cmdline", "memory_info"]):
+    tab_procs = []
+    for p in psutil.process_iter(["pid", "name", "cmdline", "memory_info", "cpu_times"]):
         info = p.info
         pid = info["pid"]
         name = info.get("name") or ""
@@ -272,18 +275,59 @@ def processes():
         role = _browser_role(name, info.get("cmdline"))
         mem = info.get("memory_info")
         rss_mb = round(mem.rss / 1048576, 1) if mem else 0.0
-        rows.append(
-            {"pid": pid, "name": name, "title": title, "role": role, "rss_mb": rss_mb}
-        )
-    return sorted(
-        rows,
-        key=lambda r: (
-            0 if r["title"] else (1 if r["role"] == "Tab" else (2 if r["name"] else 3)),
-            -r["rss_mb"] if r["role"] == "Tab" else 0,
+        ct = info.get("cpu_times")
+        cpu_s = round((ct.user + ct.system) if ct else 0.0, 1)
+        row = {
+            "pid": pid,
+            "name": name,
+            "title": title,
+            "role": role,
+            "rss_mb": rss_mb,
+            "cpu_s": cpu_s,
+            "live_cpu": 0.0,
+        }
+        rows.append(row)
+        if role == "Tab":
+            try:
+                p.cpu_percent(None)
+                tab_procs.append((p, row))
+            except psutil.Error:
+                pass
+    if tab_procs:
+        time.sleep(0.15)
+        for p, row in tab_procs:
+            try:
+                live = round(p.cpu_percent(None), 1)
+            except psutil.Error:
+                live = 0.0
+            row["live_cpu"] = live
+            if live > 0.1 or row["cpu_s"] >= 15.0:
+                row["role"] = "Active Tab"
+
+    def sort_key(r):
+        role = r["role"]
+        if r["title"]:
+            tier = 0
+        elif role == "Active Tab":
+            tier = 1
+        elif role == "Tab":
+            tier = 2
+        elif r["name"] and not role:
+            tier = 3
+        elif role:
+            tier = 4
+        else:
+            tier = 5
+        return (
+            tier,
+            -r["live_cpu"] if role == "Active Tab" else 0.0,
+            -r["cpu_s"] if role in ("Active Tab", "Tab") else 0.0,
+            -r["rss_mb"] if role in ("Active Tab", "Tab") else 0.0,
             r["name"].lower(),
             r["pid"],
-        ),
-    )
+        )
+
+    return sorted(rows, key=sort_key)
 
 
 def type_size(kind: str) -> int:
