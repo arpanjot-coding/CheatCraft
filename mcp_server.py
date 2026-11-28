@@ -6,7 +6,7 @@ from backend import remote
 
 mcp = FastMCP(
     "CheatCraft",
-    instructions="Read-only diagnostics for the process explicitly attached in the CheatCraft desktop app. Scans are aligned, exact-value and bounded; check completeness stats. No attach or memory-write tools are exposed.",
+    instructions="Memory diagnostics, writing, freezing, disassembly and debugging for the process explicitly attached in the CheatCraft desktop app.",
 )
 
 
@@ -68,6 +68,72 @@ def capture_snapshot(name: str) -> dict:
 def compare_snapshot(name: str) -> list:
     """Compare a named watch snapshot with live values; reads are not atomic."""
     return remote("compare", name=name)
+
+
+@mcp.tool()
+def write_memory(address: str, kind: str, value: str) -> dict:
+    """Write a typed value (int32, uint32, int64, float32, float64) to an address."""
+    return remote("write", address=address, kind=kind, value=value)
+
+
+@mcp.tool()
+def freeze_memory(address: str, kind: str, value: str) -> dict:
+    """Freeze an address by writing value and continuously re-writing it."""
+    return remote("freeze", address=address, kind=kind, value=value)
+
+
+@mcp.tool()
+def unfreeze_memory(address: str) -> dict:
+    """Stop freezing an address."""
+    return remote("unfreeze", address=address)
+
+
+@mcp.tool()
+def list_freezes() -> list:
+    """List all currently frozen addresses."""
+    return remote("freezes")
+
+
+@mcp.tool()
+def disassemble_memory(address: str, size: int = 256, max_insns: int = 60) -> list:
+    """Disassemble x86-64 instructions at the given address."""
+    return remote("disassemble", address=address, size=size, max_insns=max_insns)
+
+
+@mcp.tool()
+def debug_attach() -> dict:
+    """Attach the software INT3 debugger to the current target process."""
+    return remote("debug_attach")
+
+
+@mcp.tool()
+def debug_detach() -> dict:
+    """Detach the software debugger from the target process."""
+    return remote("debug_detach")
+
+
+@mcp.tool()
+def debug_status() -> dict:
+    """Get debugger attachment status, active breakpoints and recent hits."""
+    return remote("debug_status")
+
+
+@mcp.tool()
+def set_breakpoint(address: str) -> dict:
+    """Set a software INT3 breakpoint at the given address."""
+    return remote("set_breakpoint", address=address)
+
+
+@mcp.tool()
+def remove_breakpoint(address: str) -> dict:
+    """Remove a software INT3 breakpoint at the given address."""
+    return remote("remove_breakpoint", address=address)
+
+
+@mcp.tool()
+def debug_hits() -> list:
+    """List recent breakpoint hit events."""
+    return remote("debug_hits")
 
 
 if __name__ == "__main__":

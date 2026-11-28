@@ -67,6 +67,9 @@ class App(DesktopView):
         self.snapshot = tk.StringVar(value="baseline")
         self.address = tk.StringVar()
         self.label = tk.StringVar(value="value")
+        self.write_value = tk.StringVar(value="")
+        self.disasm_addr = tk.StringVar(value="")
+        self.debug_status_var = tk.StringVar(value="Debugger: Detached")
         self.refine_mode = tk.StringVar(value="equal")
         self.process_filter = tk.StringVar()
         self.build()
@@ -227,6 +230,76 @@ class App(DesktopView):
         selected = self.watches.selection()
         if selected:
             self.run("unwatch", address=self.selected(self.watches)["address"])
+
+    def _target_watch_addr_kind(self):
+        selected = self.watches.selection()
+        if selected:
+            row = self.selected(self.watches)
+            return row["address"], row["type"], row["value"]
+        return self.address.get().strip(), self.watch_kind.get(), ""
+
+    def write_watch(self):
+        addr, kind, _ = self._target_watch_addr_kind()
+        val = self.write_value.get().strip()
+        if not addr or not val:
+            self.show_error("Select a watch or enter an address and a value to write.")
+            return
+        self.run("write", lambda r: self.status.set(f"Wrote {r['value']} to {r['address']}"),
+                 address=addr, kind=kind, value=val)
+
+    def freeze_watch(self):
+        addr, kind, current = self._target_watch_addr_kind()
+        val = self.write_value.get().strip() or str(current)
+        if not addr or not val or val == "unreadable / exited":
+            self.show_error("Select a watch or enter an address and value to freeze.")
+            return
+        self.run("freeze", lambda r: self.status.set(f"Froze {r['address']} = {r['value']}"),
+                 address=addr, kind=kind, value=val)
+
+    def unfreeze_watch(self):
+        addr, _, _ = self._target_watch_addr_kind()
+        if not addr:
+            self.show_error("Select a watch or enter an address to unfreeze.")
+            return
+        self.run("unfreeze", lambda r: self.status.set(f"Unfroze {r['address']}"), address=addr)
+
+    def disassemble(self):
+        addr = self.disasm_addr.get().strip()
+        if not addr:
+            self.show_error("Enter a hexadecimal address (e.g. 0x7ff...) to disassemble.")
+            return
+
+        def done(rows):
+            self.fill(self.disasm_table, rows)
+            self.status.set(f"Disassembled {len(rows)} instructions at {addr}")
+
+        self.run("disassemble", done, address=addr)
+
+    def debug_attach(self):
+        self.run("debug_attach", lambda r: self.status.set(f"Debugger attached to PID {r['pid']}"))
+
+    def debug_detach(self):
+        self.run("debug_detach", lambda _: self.status.set("Debugger detached"))
+
+    def set_bp(self):
+        row = self.selected(self.disasm_table)
+        addr = row["address"] if row else self.disasm_addr.get().strip()
+        if not addr:
+            self.show_error("Select an instruction or enter an address to set a breakpoint.")
+            return
+        self.run("set_breakpoint", lambda r: self.status.set(f"Breakpoint set at {r['address']}"),
+                 address=addr)
+
+    def remove_bp(self):
+        bp_row = self.selected(self.bp_table)
+        dis_row = self.selected(self.disasm_table)
+        addr = (bp_row or dis_row or {}).get("address") or self.disasm_addr.get().strip()
+        if not addr:
+            self.show_error("Select a breakpoint or enter an address to remove.")
+            return
+        self.run("remove_breakpoint",
+                 lambda r: self.status.set(f"Breakpoint removed at {r['address']}"),
+                 address=addr)
 
     def captured(self, result):
         self.status.set(f"Captured {len(result['values'])} watched values as {self.snapshot.get()}")

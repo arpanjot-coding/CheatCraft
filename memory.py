@@ -1,4 +1,4 @@
-"""Read-only Windows process memory primitives. No debug privilege or write handles."""
+"""Windows process memory primitives: read, write, freeze, region scan, disassembly."""
 
 import ctypes as C
 import math
@@ -17,6 +17,13 @@ k.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
 k.WaitForSingleObject.restype = W.DWORD
 k.ReadProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
 k.ReadProcessMemory.restype = W.BOOL
+k.WriteProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
+k.WriteProcessMemory.restype = W.BOOL
+k.VirtualProtectEx.argtypes = [W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, C.POINTER(W.DWORD)]
+k.VirtualProtectEx.restype = W.BOOL
+
+# Access flags: VM_READ | VM_WRITE | VM_OPERATION | QUERY_INFORMATION | SYNCHRONIZE
+_PROCESS_ACCESS = 0x1F0FFF
 
 
 class MBI(C.Structure):
@@ -34,6 +41,35 @@ class MBI(C.Structure):
 
 k.VirtualQueryEx.argtypes = [W.HANDLE, C.c_void_p, C.POINTER(MBI), C.c_size_t]
 k.VirtualQueryEx.restype = C.c_size_t
+
+
+# ── Disassembler (capstone) ──────────────────────────────────────────────────
+try:
+    import capstone
+    _cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    _cs.detail = True
+    _CAPSTONE_OK = True
+except ImportError:
+    _CAPSTONE_OK = False
+
+
+def disassemble_bytes(data: bytes, base_address: int, max_insns: int = 100) -> list:
+    """Disassemble raw bytes starting at base_address. Returns list of dicts."""
+    if not _CAPSTONE_OK:
+        return [{"address": hex(base_address), "mnemonic": "<capstone not installed>",
+                 "op_str": "pip install capstone", "bytes": "", "size": 0}]
+    result = []
+    for insn in _cs.disasm(data, base_address):
+        result.append({
+            "address": hex(insn.address),
+            "mnemonic": insn.mnemonic,
+            "op_str": insn.op_str,
+            "bytes": insn.bytes.hex(),
+            "size": insn.size,
+        })
+        if len(result) >= max_insns:
+            break
+    return result
 
 
 def processes():
@@ -65,13 +101,15 @@ class Process:
             raise RuntimeError("Use 64-bit Python.")
         self.pid = int(pid)
         self.created = psutil.Process(pid).create_time()
-        self.handle = k.OpenProcess(0x100410, False, pid)
+        self.handle = k.OpenProcess(_PROCESS_ACCESS, False, pid)
         if not self.handle:
             code = C.get_last_error()
             if code == 5:
                 raise PermissionError(
                     5,
-                    f"Windows denied read access to PID {pid}. The target may use different privileges, restricted permissions, or process protection. This error alone does not identify anti-cheat. Run CheatCraft and your development process under the same account and privilege level. Protected third-party games are unsupported.",
+                    f"Windows denied access to PID {pid}. Run CheatCraft as Administrator "
+                    f"or attach to a process under the same account and privilege level. "
+                    f"Protected third-party games with anti-cheat are unsupported.",
                 )
             raise C.WinError(code)
 
@@ -94,6 +132,32 @@ class Process:
         ):
             raise OSError("Memory is no longer readable at " + hex(address))
         return buf.raw
+
+    def write(self, address: int, data: bytes) -> int:
+        """Write bytes to the target process. Returns number of bytes written."""
+        self.alive()
+        if address < 0 or address >= 0x7FFFFFFF0000:
+            raise ValueError("Address is outside the supported application address space.")
+        buf = C.create_string_buffer(data, len(data))
+        count = C.c_size_t()
+        # Temporarily make the page writable if needed
+        old_protect = W.DWORD(0)
+        k.VirtualProtectEx(self.handle, address, len(data), 0x40, C.byref(old_protect))  # PAGE_EXECUTE_READWRITE
+        ok = k.WriteProcessMemory(self.handle, address, buf, len(data), C.byref(count))
+        # Restore original protection
+        k.VirtualProtectEx(self.handle, address, len(data), old_protect.value or 0x20, C.byref(W.DWORD(0)))
+        if not ok or count.value != len(data):
+            raise OSError(f"WriteProcessMemory failed at {hex(address)}: wrote {count.value}/{len(data)} bytes")
+        return count.value
+
+    def disassemble(self, address: int, size: int = 256, max_insns: int = 60) -> list:
+        """Read `size` bytes at address and return disassembled instructions."""
+        self.alive()
+        try:
+            data = self.read(address, size)
+        except OSError as e:
+            return [{"address": hex(address), "mnemonic": "error", "op_str": str(e), "bytes": "", "size": 0}]
+        return disassemble_bytes(data, address, max_insns)
 
     def value(self, address, kind):
         if kind not in TYPES:

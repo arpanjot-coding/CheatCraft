@@ -24,6 +24,7 @@ class DesktopView:
             "search": "Memory search",
             "watches": "Live watches",
             "snapshots": "Snapshots",
+            "disasm": "Disasm & Debug",
             "ai": "AI connection",
             "activity": "Session activity",
         }
@@ -125,7 +126,7 @@ class DesktopView:
         self.target.set(f"{s['name']}  /  PID {pid}" if pid else "No target attached")
         self.target_detail.set(
             (
-                "Read-only process handle · local MCP available"
+                "Read/write process handle · local MCP available"
                 if s["alive"]
                 else "Target exited. Attach a running process to continue."
             )
@@ -143,6 +144,25 @@ class DesktopView:
             self.view_revision = s["revision"]
         self.fill(self.watches, view["watches"])
         self.fill(self.snapshot_table, view["snapshots"])
+        dbg = view.get("debug", {})
+        if dbg.get("attached"):
+            self.debug_status_var.set(
+                f"Debugger: Attached ({len(dbg.get('breakpoints', []))} BPs, {dbg.get('hit_count', 0)} hits)"
+            )
+        else:
+            self.debug_status_var.set("Debugger: Detached")
+        self.fill(self.bp_table, [{"address": a} for a in dbg.get("breakpoints", [])])
+        self.fill(
+            self.hits_table,
+            [
+                {
+                    "address": h["address"],
+                    "tid": h["tid"],
+                    "time": time.strftime("%H:%M:%S", time.localtime(h["time"])),
+                }
+                for h in dbg.get("recent_hits", [])
+            ],
+        )
         self.fill(
             self.activity,
             [
@@ -166,12 +186,17 @@ class DesktopView:
         s = v["status"]
         idle = not self.busy and not self.scan_state.get("active") and not self.closing
         alive = s["alive"]
+        dbg_attached = v.get("debug", {}).get("attached", False)
+        has_watch_target = bool(self.watches.selection()) or bool(self.address.get().strip())
         rules = {
             "scan": idle and alive,
             "refine": idle and alive and bool(s["matches"]),
             "watch_selected": idle and alive and bool(self.results.selection()),
             "watch_manual": idle and alive,
             "unwatch": idle and bool(self.watches.selection()),
+            "write_watch": idle and alive and has_watch_target,
+            "freeze_watch": idle and alive and has_watch_target,
+            "unfreeze_watch": idle and alive and has_watch_target,
             "copy_result": bool(self.results.selection()),
             "copy_watch": bool(self.watches.selection()),
             "snapshot": idle and alive and bool(v["watches"]),
@@ -179,6 +204,11 @@ class DesktopView:
             "attach": idle and self.process_box.get() in self.proc_map,
             "detach": idle and bool(s.get("pid")),
             "delete_snapshot": idle and bool(v["snapshots"]),
+            "disassemble": idle and alive,
+            "debug_attach": idle and alive and not dbg_attached,
+            "debug_detach": idle and dbg_attached,
+            "set_bp": idle and alive and dbg_attached,
+            "remove_bp": idle and dbg_attached,
             "refresh": idle,
             "export": idle,
             "cancel": self.scan_state.get("active", False) and not self.closing,
@@ -209,6 +239,8 @@ class DesktopView:
             self.address.set(row["address"])
             self.label.set(row["label"])
             self.watch_kind.set(row["type"])
+            if row.get("value") not in (None, "", "unreadable / exited"):
+                self.write_value.set(str(row["value"]))
 
     def show_error(self, message):
         self.banner_text.configure(text=str(message)[:1400])

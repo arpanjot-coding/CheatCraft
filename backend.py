@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import secrets
+import struct
 import sys
 import threading
 import time
@@ -11,7 +12,8 @@ from pathlib import Path
 
 import psutil
 
-from memory import Process, pack, processes, unpack
+from memory import Process, pack, processes, unpack, TYPES
+from debugger import DebuggerState
 from serialization import dumps
 from storage import write_json
 from version import VERSION
@@ -40,6 +42,28 @@ class Session:
         self.last_scan = None
         self.closed = False
         self.shutdown = threading.Event()
+        # ── New: freeze map {hex_addr: {kind, value, bytes}} ──
+        self.freezes: dict = {}
+        self._freeze_thread = threading.Thread(target=self._freeze_loop, daemon=True)
+        self._freeze_thread.start()
+        # ── Debugger state ────────────────────────────────────────────────────
+        self.debugger = DebuggerState()
+
+    def _freeze_loop(self):
+        """Background thread: re-writes frozen values every 50 ms."""
+        while not self.shutdown.is_set():
+            time.sleep(0.05)
+            if not self.freezes or not self.process:
+                continue
+            with self.lock:
+                p = self.process
+                if not p:
+                    continue
+                for addr_hex, entry in list(self.freezes.items()):
+                    try:
+                        p.write(int(addr_hex, 16), entry["bytes"])
+                    except Exception:
+                        pass  # target may have exited; cleanup on next detach
 
     def call(self, action, **args):
         if action == "cancel_scan":
@@ -70,6 +94,8 @@ class Session:
         return processes()
 
     def do_attach(self, pid):
+        self.debugger.detach()
+        self.freezes.clear()
         new = Process(int(pid))
         if self.process:
             self.process.close()
@@ -80,6 +106,8 @@ class Session:
         return self.do_status()
 
     def do_detach(self):
+        self.debugger.detach()
+        self.freezes.clear()
         if self.process:
             self.process.close()
         self.process = None
@@ -117,6 +145,8 @@ class Session:
             "status": self.do_status(),
             "results": self.rows(self.hits[:1000], observed=True),
             "watches": self.do_watches(),
+            "freezes": self.do_freezes(),
+            "debug": self.debugger.status(),
             "snapshots": [
                 {"name": name, "time": s["time"], "count": len(s["values"])}
                 for name, s in self.snapshots.items()
@@ -292,7 +322,7 @@ class Session:
                 value = self.require().value(int(a, 16), w["type"])
             except (OSError, RuntimeError):
                 value = "unreadable / exited"
-            rows.append({"address": a, **w, "value": value})
+            rows.append({"address": a, **w, "value": value, "frozen": "Frozen" if a in self.freezes else ""})
         return rows
 
     def do_unwatch(self, address):
@@ -353,6 +383,80 @@ class Session:
         del self.snapshots[name]
         return {"deleted": name}
 
+    # ── Memory write & freeze ────────────────────────────────────────────────
+
+    def do_write(self, address, kind, value):
+        """Write a typed value to the target process memory."""
+        p = self.require()
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        data = pack(kind, value)
+        p.write(a, data)
+        # Update watch baseline if this address is watched
+        addr_hex = hex(a)
+        if addr_hex in self.watches:
+            self.watches[addr_hex]["type"] = kind
+        return {"address": addr_hex, "kind": kind, "value": value, "bytes_written": len(data)}
+
+    def do_freeze(self, address, kind, value):
+        """Freeze an address: write the value now and keep re-writing it every 50 ms."""
+        p = self.require()
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        data = pack(kind, value)
+        p.write(a, data)
+        self.freezes[hex(a)] = {"kind": kind, "value": str(value), "bytes": data}
+        return {"frozen": True, "address": hex(a), "kind": kind, "value": str(value)}
+
+    def do_unfreeze(self, address):
+        """Stop freezing an address."""
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        removed = self.freezes.pop(hex(a), None)
+        return {"unfrozen": removed is not None, "address": hex(a)}
+
+    def do_freezes(self):
+        """List all currently frozen addresses."""
+        return [
+            {"address": addr, "kind": e["kind"], "value": e["value"]}
+            for addr, e in self.freezes.items()
+        ]
+
+    # ── Disassembler ─────────────────────────────────────────────────────────
+
+    def do_disassemble(self, address, size=256, max_insns=60):
+        """Disassemble instructions at the given address in the target process."""
+        p = self.require()
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        if a < 0 or a >= 0x7FFFFFFF0000:
+            raise ValueError("Address is outside the supported application address space.")
+        return p.disassemble(a, int(size), int(max_insns))
+
+    # ── Debugger operations ───────────────────────────────────────────────────
+
+    def do_debug_attach(self):
+        """Attach the software debugger to the currently selected process."""
+        p = self.require()
+        return self.debugger.attach(p.pid)
+
+    def do_debug_detach(self):
+        return self.debugger.detach()
+
+    def do_debug_status(self):
+        return self.debugger.status()
+
+    def do_set_breakpoint(self, address):
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        return self.debugger.set_breakpoint(a)
+
+    def do_remove_breakpoint(self, address):
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        return self.debugger.remove_breakpoint(a)
+
+    def do_list_breakpoints(self):
+        return {"breakpoints": self.debugger.list_breakpoints()}
+
+    def do_debug_hits(self):
+        with self.debugger.lock:
+            return list(reversed(self.debugger.hits[-100:]))
+
     def begin_close(self):
         self.shutdown.set()
         self.cancel.set()
@@ -360,6 +464,7 @@ class Session:
     def close(self):
         self.begin_close()
         self.closed = True
+        self.debugger.detach()
         if self.process:
             self.process.close()
 
@@ -384,6 +489,18 @@ def start_bridge(session, config_path=CONFIG):
         "unwatch",
         "cancel_scan",
         "scan_progress",
+        "write",
+        "freeze",
+        "unfreeze",
+        "freezes",
+        "disassemble",
+        "debug_attach",
+        "debug_detach",
+        "debug_status",
+        "set_breakpoint",
+        "remove_breakpoint",
+        "list_breakpoints",
+        "debug_hits",
     }
     slots = threading.BoundedSemaphore(8)
 

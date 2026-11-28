@@ -307,7 +307,11 @@ class MemoryTests(unittest.TestCase):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertEqual(len(names), 10)
+                    self.assertEqual(len(names), 21)
+                    self.assertIn("write_memory", names)
+                    self.assertIn("freeze_memory", names)
+                    self.assertIn("disassemble_memory", names)
+                    self.assertIn("debug_attach", names)
                     self.assertNotIn("attach", names)
                     r = await client.call_tool("scan_progress", {})
                     self.assertFalse(r.isError)
@@ -348,6 +352,38 @@ class MemoryTests(unittest.TestCase):
         finally:
             listener.close()
             temp.cleanup()
+
+    def test_write_freeze_disassemble_and_debug(self):
+        import time as _t
+
+        s, i = self.s, self.info
+        addr = hex(i["health"])
+        # Write memory
+        w = s.call("write", address=addr, kind="int32", value="999")
+        self.assertEqual(w["bytes_written"], 4)
+        self.assertEqual(s.process.value(i["health"], "int32"), 999)
+
+        # Freeze memory: damage sample, wait briefly, verify freeze loop restores 500
+        f = s.call("freeze", address=addr, kind="int32", value="500")
+        self.assertTrue(f["frozen"])
+        self.assertEqual(len(s.call("freezes")), 1)
+        s.call("sample_change", command="damage")
+        _t.sleep(0.15)
+        self.assertEqual(s.process.value(i["health"], "int32"), 500)
+        u = s.call("unfreeze", address=addr)
+        self.assertTrue(u["unfrozen"])
+        self.assertEqual(s.call("freezes"), [])
+
+        # Disassemble (works even without capstone by returning a structured entry)
+        insns = s.call("disassemble", address=addr, size=32, max_insns=5)
+        self.assertIsInstance(insns, list)
+        self.assertGreaterEqual(len(insns), 1)
+        self.assertIn("address", insns[0])
+
+        # Debugger status
+        st = s.call("debug_status")
+        self.assertFalse(st["attached"])
+        self.assertEqual(st["breakpoints"], [])
 
 
 if __name__ == "__main__":

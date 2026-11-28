@@ -140,6 +140,7 @@ def build(app):
         "search": "Memory search",
         "watches": "Live watches",
         "snapshots": "Snapshots",
+        "disasm": "Disasm & Debug",
         "ai": "AI connection",
         "activity": "Session activity",
     }
@@ -150,7 +151,7 @@ def build(app):
     foot = tk.Frame(side, bg=SIDE)
     foot.pack(side="bottom", fill="x", padx=18, pady=24)
     label(foot, "●  Local MCP ready", 9, ACCENT).pack(anchor="w")
-    label(foot, f"Read-only diagnostics\nWindows x64 · v{VERSION}", 9, MUTED).pack(
+    label(foot, f"Memory & debug tools\nWindows x64 · v{VERSION}", 9, MUTED).pack(
         anchor="w", pady=(9, 18)
     )
     main = tk.Frame(a.root, bg=BG, padx=24, pady=20)
@@ -300,12 +301,19 @@ def build(app):
     button(bar, "Add watch", a.watch_manual, "watch_manual", True).grid(row=1, column=3)
     a.watches = table(
         watch,
-        ("label", "address", "type", "value"),
+        ("label", "address", "type", "value", "frozen"),
         empty="No watched values\nAdd an address or watch a search result.",
     )
     a.watches.bind("<<TreeviewSelect>>", a.select_watch, add="+")
+    edit_bar = tk.Frame(watch, bg=CARD)
+    edit_bar.pack(fill="x", pady=(12, 0))
+    label(edit_bar, "New value:", 9, MUTED).pack(side="left", padx=(0, 6))
+    ttk.Entry(edit_bar, textvariable=a.write_value, width=16).pack(side="left", padx=(0, 8))
+    button(edit_bar, "Write value", a.write_watch, "write_watch", True).pack(side="left")
+    button(edit_bar, "Freeze", a.freeze_watch, "freeze_watch").pack(side="left", padx=(8, 0))
+    button(edit_bar, "Unfreeze", a.unfreeze_watch, "unfreeze_watch").pack(side="left", padx=(8, 0))
     bar = tk.Frame(watch, bg=CARD)
-    bar.pack(fill="x", pady=(12, 0))
+    bar.pack(fill="x", pady=(10, 0))
     button(bar, "Remove selected", a.unwatch, "unwatch").pack(side="left")
     button(bar, "Copy address", lambda: a.copy_address(a.watches), "copy_watch").pack(
         side="left", padx=8
@@ -352,6 +360,49 @@ def build(app):
         ("label", "before", "after", "state"),
         105,
         empty="Capture a baseline, then compare\nit with live watched values.",
+    )
+    disasm = a.pages["disasm"]
+    dtop = tk.Frame(disasm, bg=CARD, padx=16, pady=14)
+    dtop.pack(fill="x", pady=(0, 12))
+    label(dtop, "Disassembler & Software Debugger", 13, bold=True).pack(anchor="w")
+    label(
+        dtop,
+        "Disassemble x86-64 instructions at an address and set INT3 software breakpoints.",
+        9,
+        MUTED,
+    ).pack(anchor="w", pady=(4, 10))
+    dbar = tk.Frame(dtop, bg=CARD)
+    dbar.pack(fill="x")
+    ttk.Entry(dbar, textvariable=a.disasm_addr, width=22).pack(side="left", padx=(0, 8))
+    button(dbar, "Disassemble", a.disassemble, "disassemble", True).pack(side="left")
+    button(dbar, "Attach debugger", a.debug_attach, "debug_attach").pack(side="left", padx=(16, 0))
+    button(dbar, "Detach debugger", a.debug_detach, "debug_detach").pack(side="left", padx=(8, 0))
+    label(dbar, size=9, color=ACCENT, textvariable=a.debug_status_var).pack(side="right")
+    dbody = tk.Frame(disasm, bg=BG)
+    dbody.pack(fill="both", expand=True)
+    dbody.columnconfigure(0, weight=3)
+    dbody.columnconfigure(1, weight=2)
+    dbody.rowconfigure(0, weight=1)
+    dleft = tk.Frame(dbody, bg=CARD, padx=12, pady=12)
+    dleft.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+    label(dleft, "Instructions", 11, bold=True).pack(anchor="w", pady=(0, 8))
+    a.disasm_table = table(
+        dleft,
+        ("address", "bytes", "mnemonic", "op_str"),
+        110,
+        empty="Enter an address above and click Disassemble.",
+    )
+    bp_bar = tk.Frame(dleft, bg=CARD)
+    bp_bar.pack(fill="x", pady=(10, 0))
+    button(bp_bar, "Set breakpoint", a.set_bp, "set_bp", True).pack(side="left")
+    button(bp_bar, "Remove breakpoint", a.remove_bp, "remove_bp").pack(side="left", padx=8)
+    dright = tk.Frame(dbody, bg=CARD, padx=12, pady=12)
+    dright.grid(row=0, column=1, sticky="nsew")
+    label(dright, "Active Breakpoints", 11, bold=True).pack(anchor="w", pady=(0, 8))
+    a.bp_table = table(dright, ("address",), 140, empty="No active breakpoints")
+    label(dright, "Breakpoint Hits", 11, bold=True).pack(anchor="w", pady=(12, 8))
+    a.hits_table = table(
+        dright, ("address", "tid", "time"), 90, empty="No breakpoint hits recorded"
     )
     ai = tk.Frame(a.pages["ai"], bg=CARD, padx=24, pady=20)
     ai.pack(fill="both", expand=True)
