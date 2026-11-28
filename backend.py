@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 
-from memory import Process, pack, processes, unpack, TYPES
+from memory import Process, enable_debug_privilege, is_admin, pack, processes, system_max_address, unpack, TYPES
 from debugger import DebuggerState
 from serialization import dumps
 from storage import write_json
@@ -135,6 +135,9 @@ class Session:
             "matches": len(self.hits),
             "name": name,
             "alive": alive,
+            "can_write": bool(self.process and self.process.can_write),
+            "is_admin": is_admin(),
+            "debug_privilege": enable_debug_privilege(),
             "revision": self.revision,
             "scan": copy.deepcopy(self.last_scan),
             "audit": copy.deepcopy(self.audit[-30:]),
@@ -171,12 +174,17 @@ class Session:
         self.process.alive()
         return self.process
 
-    def do_scan(self, kind, value, start=0, end=0x7FFFFFFF0000):
+    def do_scan(self, kind, value, start=0, end=0x7FFFFFFF0000, budget_mb=0):
         p = self.require()
         pack(kind, value)
         start, end = int(start), int(end)
-        if start < 0 or end <= start or end > 0x7FFFFFFF0000:
+        max_addr = system_max_address()
+        if start < 0 or end <= start or end > max_addr:
             raise ValueError("Invalid address range.")
+        budget_mb = int(budget_mb)
+        if budget_mb < 0:
+            raise ValueError("Scan budget must be 0 (all memory) or positive MiB.")
+        budget = budget_mb * 1024 * 1024 if budget_mb > 0 else None
         self.cancel.clear()
         if self.shutdown.is_set():
             raise RuntimeError("The desktop session is closing.")
@@ -188,6 +196,7 @@ class Session:
                 value,
                 start,
                 end,
+                budget=budget,
                 cancel=self.cancel,
                 observed=observed,
                 progress=lambda r: setattr(
@@ -397,6 +406,20 @@ class Session:
             self.watches[addr_hex]["type"] = kind
         return {"address": addr_hex, "kind": kind, "value": value, "bytes_written": len(data)}
 
+    def do_write_bytes(self, address, hex_bytes):
+        """Write raw hex bytes (e.g. '90 90 90') to the target process memory."""
+        p = self.require()
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        cleaned = str(hex_bytes).replace(" ", "").replace(",", "").replace("0x", "")
+        if not cleaned:
+            raise ValueError("Enter hexadecimal bytes to write (e.g. 90 90).")
+        try:
+            data = bytes.fromhex(cleaned)
+        except ValueError as e:
+            raise ValueError("Invalid hexadecimal byte string.") from e
+        p.write(a, data)
+        return {"address": hex(a), "bytes": data.hex(), "bytes_written": len(data)}
+
     def do_freeze(self, address, kind, value):
         """Freeze an address: write the value now and keep re-writing it every 50 ms."""
         p = self.require()
@@ -457,6 +480,17 @@ class Session:
         with self.debugger.lock:
             return list(reversed(self.debugger.hits[-100:]))
 
+    def do_set_watchpoint(self, address, access="write", size=4):
+        """Set a hardware watchpoint (DR0-DR3) on a data address."""
+        self.require()
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        return self.debugger.set_watchpoint(a, str(access), int(size))
+
+    def do_remove_watchpoint(self, address):
+        """Remove a hardware watchpoint from a data address."""
+        a = int(address, 0) if isinstance(address, str) else int(address)
+        return self.debugger.remove_watchpoint(a)
+
     def begin_close(self):
         self.shutdown.set()
         self.cancel.set()
@@ -490,6 +524,7 @@ def start_bridge(session, config_path=CONFIG):
         "cancel_scan",
         "scan_progress",
         "write",
+        "write_bytes",
         "freeze",
         "unfreeze",
         "freezes",
@@ -500,6 +535,8 @@ def start_bridge(session, config_path=CONFIG):
         "set_breakpoint",
         "remove_breakpoint",
         "list_breakpoints",
+        "set_watchpoint",
+        "remove_watchpoint",
         "debug_hits",
     }
     slots = threading.BoundedSemaphore(8)

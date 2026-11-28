@@ -17,9 +17,11 @@ def session_status() -> dict:
 
 
 @mcp.tool()
-def search_memory(kind: str, value: str, start: int = 0, end: int = 0x7FFFFFFF0000) -> dict:
-    """Start an exact aligned search (int32, uint32, int64, float32, float64). Replaces prior candidates; max 256 MiB / 10,000 matches. Addresses are decimal integers."""
-    return remote("scan", kind=kind, value=value, start=start, end=end)
+def search_memory(
+    kind: str, value: str, start: int = 0, end: int = 0x7FFFFFFF0000, budget_mb: int = 0
+) -> dict:
+    """Start an exact aligned search (int32, uint32, int64, float32, float64). budget_mb=0 scans all readable memory; max 10,000 matches. Addresses are decimal integers."""
+    return remote("scan", kind=kind, value=value, start=start, end=end, budget_mb=budget_mb)
 
 
 @mcp.tool()
@@ -77,6 +79,12 @@ def write_memory(address: str, kind: str, value: str) -> dict:
 
 
 @mcp.tool()
+def write_bytes(address: str, hex_bytes: str) -> dict:
+    """Write raw hexadecimal bytes (e.g. '90 90 90' for NOPs) to an address."""
+    return remote("write_bytes", address=address, hex_bytes=hex_bytes)
+
+
+@mcp.tool()
 def freeze_memory(address: str, kind: str, value: str) -> dict:
     """Freeze an address by writing value and continuously re-writing it."""
     return remote("freeze", address=address, kind=kind, value=value)
@@ -131,8 +139,20 @@ def remove_breakpoint(address: str) -> dict:
 
 
 @mcp.tool()
+def set_watchpoint(address: str, access: str = "write", size: int = 4) -> dict:
+    """Set a hardware watchpoint (DR0-DR3) on a data address to find which instructions write/access it."""
+    return remote("set_watchpoint", address=address, access=access, size=size)
+
+
+@mcp.tool()
+def remove_watchpoint(address: str) -> dict:
+    """Remove a hardware watchpoint from a data address."""
+    return remote("remove_watchpoint", address=address)
+
+
+@mcp.tool()
 def debug_hits() -> list:
-    """List recent breakpoint hit events."""
+    """List recent breakpoint and hardware watchpoint hit events."""
     return remote("debug_hits")
 
 

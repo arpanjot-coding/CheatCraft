@@ -163,6 +163,8 @@ def build(app):
     a.page_title = label(header, "Memory search", 25, bold=True)
     a.page_title.pack(side="left")
     button(header, "Export session", a.export, "export").pack(side="right")
+    button(header, "Elevate (Admin)", a.elevate, "elevate").pack(side="right", padx=(0, 8))
+    label(header, size=9, color=ACCENT, textvariable=a.priv_badge).pack(side="right", padx=(0, 14))
     target = tk.Frame(main, bg=CARD, padx=16, pady=13)
     target.grid(row=1, column=0, sticky="ew")
     target.columnconfigure(0, weight=1)
@@ -251,6 +253,9 @@ def build(app):
     bar = tk.Frame(candidates, bg=CARD)
     bar.pack(fill="x", pady=(12, 0))
     button(bar, "Watch selected", a.watch_selected, "watch_selected", True).pack(side="left")
+    button(bar, "Disassemble", lambda: a.disassemble_selected(a.results), "disasm_result").pack(
+        side="left", padx=(8, 0)
+    )
     button(bar, "Copy address", lambda: a.copy_address(a.results), "copy_result").pack(
         side="left", padx=8
     )
@@ -272,7 +277,8 @@ def build(app):
     button(inspector, "Refine candidates", lambda: a.search(True), "refine").pack(fill="x")
     field(inspector, "Range start", a.start)
     field(inspector, "Range end (exclusive)", a.end)
-    label(inspector, "Aligned reads · 256 MiB budget\n10,000 candidates maximum", 8, MUTED).pack(
+    field(inspector, "Max scan (MiB, 0 = all memory)", a.budget_mb)
+    label(inspector, "Aligned reads · 0 = full memory\n10,000 candidates maximum", 8, MUTED).pack(
         anchor="w", pady=(11, 0)
     )
     # The value also starts a NEW exact scan, regardless of refinement mode.
@@ -312,11 +318,15 @@ def build(app):
     button(edit_bar, "Write value", a.write_watch, "write_watch", True).pack(side="left")
     button(edit_bar, "Freeze", a.freeze_watch, "freeze_watch").pack(side="left", padx=(8, 0))
     button(edit_bar, "Unfreeze", a.unfreeze_watch, "unfreeze_watch").pack(side="left", padx=(8, 0))
+    button(edit_bar, "Find writes (BP)", a.watch_writes, "watch_writes").pack(side="left", padx=(8, 0))
     bar = tk.Frame(watch, bg=CARD)
     bar.pack(fill="x", pady=(10, 0))
     button(bar, "Remove selected", a.unwatch, "unwatch").pack(side="left")
     button(bar, "Copy address", lambda: a.copy_address(a.watches), "copy_watch").pack(
         side="left", padx=8
+    )
+    button(bar, "Disassemble", lambda: a.disassemble_selected(a.watches), "disasm_watch").pack(
+        side="left"
     )
     button(bar, "Open snapshots", lambda: a.navigate("snapshots")).pack(side="right")
     snapshots = a.pages["snapshots"]
@@ -396,14 +406,32 @@ def build(app):
     bp_bar.pack(fill="x", pady=(10, 0))
     button(bp_bar, "Set breakpoint", a.set_bp, "set_bp", True).pack(side="left")
     button(bp_bar, "Remove breakpoint", a.remove_bp, "remove_bp").pack(side="left", padx=8)
+    button(bp_bar, "NOP instruction", a.nop_instruction, "nop_insn").pack(side="left")
+    patch_bar = tk.Frame(dleft, bg=CARD)
+    patch_bar.pack(fill="x", pady=(8, 0))
+    label(patch_bar, "Patch hex:", 9, MUTED).pack(side="left", padx=(0, 6))
+    ttk.Entry(patch_bar, textvariable=a.patch_hex, width=22).pack(side="left", padx=(0, 8))
+    button(patch_bar, "Patch bytes", a.patch_bytes, "patch_bytes").pack(side="left")
     dright = tk.Frame(dbody, bg=CARD, padx=12, pady=12)
     dright.grid(row=0, column=1, sticky="nsew")
-    label(dright, "Active Breakpoints", 11, bold=True).pack(anchor="w", pady=(0, 8))
-    a.bp_table = table(dright, ("address",), 140, empty="No active breakpoints")
-    label(dright, "Breakpoint Hits", 11, bold=True).pack(anchor="w", pady=(12, 8))
-    a.hits_table = table(
-        dright, ("address", "tid", "time"), 90, empty="No breakpoint hits recorded"
+    label(dright, "Hardware Watchpoints (DR0-DR3)", 11, bold=True).pack(anchor="w", pady=(0, 6))
+    wp_bar = tk.Frame(dright, bg=CARD)
+    wp_bar.pack(fill="x", pady=(0, 8))
+    ttk.Entry(wp_bar, textvariable=a.wp_addr, width=18).pack(side="left", padx=(0, 6))
+    button(wp_bar, "Watch writes", a.set_wp, "set_wp", True).pack(side="left")
+    button(wp_bar, "Remove WP", a.remove_wp, "remove_wp").pack(side="left", padx=(6, 0))
+    a.wp_table = table(
+        dright, ("slot", "address", "access", "size"), 65, empty="No active watchpoints"
     )
+    label(dright, "Software Breakpoints (INT3)", 11, bold=True).pack(anchor="w", pady=(10, 6))
+    a.bp_table = table(dright, ("address",), 140, empty="No active breakpoints")
+    label(dright, "Breakpoint & Watchpoint Hits (double-click to disasm)", 11, bold=True).pack(
+        anchor="w", pady=(10, 6)
+    )
+    a.hits_table = table(
+        dright, ("address", "watch_address", "kind", "tid", "time"), 75, empty="No hits recorded"
+    )
+    a.hits_table.bind("<Double-1>", a.inspect_hit, add="+")
     ai = tk.Frame(a.pages["ai"], bg=CARD, padx=24, pady=20)
     ai.pack(fill="both", expand=True)
     label(ai, "Your AI. The same live session.", 20, bold=True).pack(anchor="w")

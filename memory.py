@@ -1,17 +1,25 @@
-"""Windows process memory primitives: read, write, freeze, region scan, disassembly."""
+"""Windows process memory primitives: privileges, read, write, region scan, disassembly."""
 
 import ctypes as C
 import math
+import os
 import struct
+import sys
 import time
 from ctypes import wintypes as W
 
 import psutil
 
 TYPES = {"int32": "i", "uint32": "I", "int64": "q", "float32": "f", "float64": "d"}
+
 k = C.WinDLL("kernel32", use_last_error=True)
+adv = C.WinDLL("advapi32", use_last_error=True)
+shell32 = C.WinDLL("shell32", use_last_error=True)
+
 k.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
 k.OpenProcess.restype = W.HANDLE
+k.GetCurrentProcess.argtypes = []
+k.GetCurrentProcess.restype = W.HANDLE
 k.CloseHandle.argtypes = [W.HANDLE]
 k.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
 k.WaitForSingleObject.restype = W.DWORD
@@ -21,9 +29,127 @@ k.WriteProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C
 k.WriteProcessMemory.restype = W.BOOL
 k.VirtualProtectEx.argtypes = [W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, C.POINTER(W.DWORD)]
 k.VirtualProtectEx.restype = W.BOOL
+k.FlushInstructionCache.argtypes = [W.HANDLE, C.c_void_p, C.c_size_t]
+k.FlushInstructionCache.restype = W.BOOL
 
-# Access flags: VM_READ | VM_WRITE | VM_OPERATION | QUERY_INFORMATION | SYNCHRONIZE
-_PROCESS_ACCESS = 0x1F0FFF
+
+class SYSTEM_INFO(C.Structure):
+    _fields_ = [
+        ("wProcessorArchitecture", W.WORD),
+        ("wReserved", W.WORD),
+        ("dwPageSize", W.DWORD),
+        ("lpMinimumApplicationAddress", C.c_void_p),
+        ("lpMaximumApplicationAddress", C.c_void_p),
+        ("dwActiveProcessorMask", C.c_size_t),
+        ("dwNumberOfProcessors", W.DWORD),
+        ("dwProcessorType", W.DWORD),
+        ("dwAllocationGranularity", W.DWORD),
+        ("wProcessorLevel", W.WORD),
+        ("wProcessorRevision", W.WORD),
+    ]
+
+
+k.GetSystemInfo.argtypes = [C.POINTER(SYSTEM_INFO)]
+k.GetSystemInfo.restype = None
+
+
+class LUID(C.Structure):
+    _fields_ = [("LowPart", W.DWORD), ("HighPart", W.LONG)]
+
+
+class LUID_AND_ATTRIBUTES(C.Structure):
+    _fields_ = [("Luid", LUID), ("Attributes", W.DWORD)]
+
+
+class TOKEN_PRIVILEGES(C.Structure):
+    _fields_ = [("PrivilegeCount", W.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+
+adv.OpenProcessToken.argtypes = [W.HANDLE, W.DWORD, C.POINTER(W.HANDLE)]
+adv.OpenProcessToken.restype = W.BOOL
+adv.LookupPrivilegeValueW.argtypes = [W.LPCWSTR, W.LPCWSTR, C.POINTER(LUID)]
+adv.LookupPrivilegeValueW.restype = W.BOOL
+adv.AdjustTokenPrivileges.argtypes = [
+    W.HANDLE, W.BOOL, C.POINTER(TOKEN_PRIVILEGES), W.DWORD, C.c_void_p, C.c_void_p,
+]
+adv.AdjustTokenPrivileges.restype = W.BOOL
+shell32.IsUserAnAdmin.argtypes = []
+shell32.IsUserAnAdmin.restype = W.BOOL
+shell32.ShellExecuteW.argtypes = [W.HWND, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, C.c_int]
+shell32.ShellExecuteW.restype = W.HINSTANCE
+
+# Access flags:
+# 0x1F0FFF: PROCESS_ALL_ACCESS
+# 0x100438: PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION | SYNCHRONIZE
+# 0x100410: PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | SYNCHRONIZE
+_ACCESS_MODES = (
+    (0x1F0FFF, True),
+    (0x100438, True),
+    (0x100410, False),
+)
+
+_PRIVILEGE_CACHE = None
+
+
+def is_admin() -> bool:
+    """Return True if the current process has Administrator privileges."""
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def enable_debug_privilege() -> bool:
+    """Attempt to enable SeDebugPrivilege on the current process token."""
+    global _PRIVILEGE_CACHE
+    if _PRIVILEGE_CACHE is True:
+        return True
+    token = W.HANDLE()
+    # TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY = 0x0028
+    if not adv.OpenProcessToken(k.GetCurrentProcess(), 0x0028, C.byref(token)):
+        _PRIVILEGE_CACHE = False
+        return False
+    try:
+        luid = LUID()
+        if not adv.LookupPrivilegeValueW(None, "SeDebugPrivilege", C.byref(luid)):
+            _PRIVILEGE_CACHE = False
+            return False
+        tp = TOKEN_PRIVILEGES()
+        tp.PrivilegeCount = 1
+        tp.Privileges[0].Luid = luid
+        tp.Privileges[0].Attributes = 0x00000002  # SE_PRIVILEGE_ENABLED
+        ok = adv.AdjustTokenPrivileges(token, False, C.byref(tp), 0, None, None)
+        err = C.get_last_error()
+        # ERROR_SUCCESS (0) means all requested privileges were adjusted;
+        # ERROR_NOT_ALL_ASSIGNED (1300) means the token lacks SeDebugPrivilege.
+        granted = bool(ok) and err == 0
+        _PRIVILEGE_CACHE = granted
+        return granted
+    finally:
+        k.CloseHandle(token)
+
+
+def relaunch_as_admin() -> bool:
+    """Re-launch the current application with a UAC Administrator prompt."""
+    exe = sys.executable
+    if getattr(sys, "frozen", False):
+        params = " ".join(f'"{a}"' for a in sys.argv[1:])
+    else:
+        if os.path.basename(exe).lower() == "python.exe":
+            pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            if os.path.exists(pythonw):
+                exe = pythonw
+        params = " ".join(f'"{a}"' for a in sys.argv)
+    rc = shell32.ShellExecuteW(None, "runas", exe, params, os.getcwd(), 1)
+    return int(rc) > 32
+
+
+def system_max_address() -> int:
+    """Return the platform's maximum user-mode application address (rounded up to page)."""
+    si = SYSTEM_INFO()
+    k.GetSystemInfo(C.byref(si))
+    top = si.lpMaximumApplicationAddress or 0x7FFFFFFEFFFF
+    return min(0x7FFFFFFF0000, ((top + 0xFFF) // 0x1000) * 0x1000)
 
 
 class MBI(C.Structure):
@@ -43,30 +169,46 @@ k.VirtualQueryEx.argtypes = [W.HANDLE, C.c_void_p, C.POINTER(MBI), C.c_size_t]
 k.VirtualQueryEx.restype = C.c_size_t
 
 
-# ── Disassembler (capstone) ──────────────────────────────────────────────────
+# ── Disassembler (capstone with safe hex fallback) ────────────────────────────
 try:
     import capstone
+
     _cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     _cs.detail = True
     _CAPSTONE_OK = True
 except ImportError:
+    _cs = None
     _CAPSTONE_OK = False
 
 
 def disassemble_bytes(data: bytes, base_address: int, max_insns: int = 100) -> list:
     """Disassemble raw bytes starting at base_address. Returns list of dicts."""
     if not _CAPSTONE_OK:
-        return [{"address": hex(base_address), "mnemonic": "<capstone not installed>",
-                 "op_str": "pip install capstone", "bytes": "", "size": 0}]
+        rows = []
+        for offset in range(0, min(len(data), max_insns * 8), 8):
+            chunk = data[offset : offset + 8]
+            rows.append(
+                {
+                    "address": hex(base_address + offset),
+                    "mnemonic": "db",
+                    "op_str": " ".join(f"{b:02x}" for b in chunk)
+                    + "  (install capstone for full x86-64)",
+                    "bytes": chunk.hex(),
+                    "size": len(chunk),
+                }
+            )
+        return rows
     result = []
     for insn in _cs.disasm(data, base_address):
-        result.append({
-            "address": hex(insn.address),
-            "mnemonic": insn.mnemonic,
-            "op_str": insn.op_str,
-            "bytes": insn.bytes.hex(),
-            "size": insn.size,
-        })
+        result.append(
+            {
+                "address": hex(insn.address),
+                "mnemonic": insn.mnemonic,
+                "op_str": insn.op_str,
+                "bytes": insn.bytes.hex(),
+                "size": insn.size,
+            }
+        )
         if len(result) >= max_insns:
             break
     return result
@@ -99,19 +241,31 @@ class Process:
     def __init__(self, pid):
         if C.sizeof(C.c_void_p) != 8:
             raise RuntimeError("Use 64-bit Python.")
+        enable_debug_privilege()
         self.pid = int(pid)
         self.created = psutil.Process(pid).create_time()
-        self.handle = k.OpenProcess(_PROCESS_ACCESS, False, pid)
+        self.handle = None
+        self.can_write = False
+        last_err = 0
+        for access, writable in _ACCESS_MODES:
+            h = k.OpenProcess(access, False, self.pid)
+            if h:
+                self.handle = h
+                self.can_write = writable
+                break
+            last_err = C.get_last_error()
         if not self.handle:
-            code = C.get_last_error()
-            if code == 5:
+            if last_err == 5:
+                hint = (
+                    "CheatCraft is not running as Administrator; click 'Elevate (Admin)' to access elevated processes."
+                    if not is_admin()
+                    else "The target uses Protected Process Light (PPL) or kernel anti-cheat protection, which Windows blocks from user-mode."
+                )
                 raise PermissionError(
                     5,
-                    f"Windows denied access to PID {pid}. Run CheatCraft as Administrator "
-                    f"or attach to a process under the same account and privilege level. "
-                    f"Protected third-party games with anti-cheat are unsupported.",
+                    f"Windows denied access to PID {self.pid}. {hint}",
                 )
-            raise C.WinError(code)
+            raise C.WinError(last_err)
 
     def close(self):
         if self.handle:
@@ -136,18 +290,38 @@ class Process:
     def write(self, address: int, data: bytes) -> int:
         """Write bytes to the target process. Returns number of bytes written."""
         self.alive()
+        if not self.can_write:
+            raise PermissionError(
+                f"Read-only handle for PID {self.pid}. Run CheatCraft as Administrator to write memory."
+            )
         if address < 0 or address >= 0x7FFFFFFF0000:
             raise ValueError("Address is outside the supported application address space.")
+        if not data:
+            return 0
         buf = C.create_string_buffer(data, len(data))
         count = C.c_size_t()
-        # Temporarily make the page writable if needed
-        old_protect = W.DWORD(0)
-        k.VirtualProtectEx(self.handle, address, len(data), 0x40, C.byref(old_protect))  # PAGE_EXECUTE_READWRITE
+        # First try writing directly; if the page is read-only/execute-only, adjust protection.
         ok = k.WriteProcessMemory(self.handle, address, buf, len(data), C.byref(count))
-        # Restore original protection
-        k.VirtualProtectEx(self.handle, address, len(data), old_protect.value or 0x20, C.byref(W.DWORD(0)))
         if not ok or count.value != len(data):
-            raise OSError(f"WriteProcessMemory failed at {hex(address)}: wrote {count.value}/{len(data)} bytes")
+            old_protect = W.DWORD(0)
+            prot_changed = bool(
+                k.VirtualProtectEx(self.handle, address, len(data), 0x40, C.byref(old_protect))
+            )
+            try:
+                count.value = 0
+                ok = k.WriteProcessMemory(self.handle, address, buf, len(data), C.byref(count))
+                err = C.get_last_error()
+            finally:
+                if prot_changed:
+                    k.VirtualProtectEx(
+                        self.handle, address, len(data), old_protect.value, C.byref(W.DWORD(0))
+                    )
+            if not ok or count.value != len(data):
+                raise OSError(
+                    f"WriteProcessMemory failed at {hex(address)} (WinError {err}): "
+                    f"wrote {count.value}/{len(data)} bytes"
+                )
+        k.FlushInstructionCache(self.handle, address, len(data))
         return count.value
 
     def disassemble(self, address: int, size: int = 256, max_insns: int = 60) -> list:
@@ -156,7 +330,15 @@ class Process:
         try:
             data = self.read(address, size)
         except OSError as e:
-            return [{"address": hex(address), "mnemonic": "error", "op_str": str(e), "bytes": "", "size": 0}]
+            return [
+                {
+                    "address": hex(address),
+                    "mnemonic": "error",
+                    "op_str": str(e),
+                    "bytes": "",
+                    "size": 0,
+                }
+            ]
         return disassemble_bytes(data, address, max_insns)
 
     def value(self, address, kind):
@@ -194,7 +376,7 @@ class Process:
         value,
         start=0,
         end=0x7FFFFFFF0000,
-        budget=256 * 1024 * 1024,
+        budget=None,
         cap=10000,
         cancel=None,
         progress=None,
@@ -203,6 +385,7 @@ class Process:
         needle = pack(kind, value)
         hits, scanned, skipped = [], 0, 0
         started = time.monotonic()
+        limit_bytes = budget if (budget is not None and budget > 0) else None
 
         def stats(reason):
             return {
@@ -218,9 +401,10 @@ class Process:
             while offset < size:
                 if cancel is not None and cancel.is_set():
                     return hits, stats("cancelled")
-                if scanned >= budget:
+                if limit_bytes is not None and scanned >= limit_bytes:
                     return hits, stats("byte budget")
-                n = min(1024 * 1024, size - offset, budget - scanned)
+                remaining_budget = (limit_bytes - scanned) if limit_bytes is not None else size - offset
+                n = min(1024 * 1024, size - offset, remaining_budget)
                 address = base + offset
                 try:
                     data = self.read(address, min(n + len(needle) - 1, size - offset))

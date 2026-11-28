@@ -307,11 +307,13 @@ class MemoryTests(unittest.TestCase):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertEqual(len(names), 21)
+                    self.assertEqual(len(names), 24)
                     self.assertIn("write_memory", names)
+                    self.assertIn("write_bytes", names)
                     self.assertIn("freeze_memory", names)
                     self.assertIn("disassemble_memory", names)
                     self.assertIn("debug_attach", names)
+                    self.assertIn("set_watchpoint", names)
                     self.assertNotIn("attach", names)
                     r = await client.call_tool("scan_progress", {})
                     self.assertFalse(r.isError)
@@ -374,16 +376,49 @@ class MemoryTests(unittest.TestCase):
         self.assertTrue(u["unfrozen"])
         self.assertEqual(s.call("freezes"), [])
 
+        # Write raw bytes (NOP) and verify
+        wb = s.call("write_bytes", address=addr, hex_bytes="90 90 90 90")
+        self.assertEqual(wb["bytes_written"], 4)
+        self.assertEqual(s.process.read(i["health"], 4), b"\x90\x90\x90\x90")
+        s.call("sample_change", command="reset")
+
         # Disassemble (works even without capstone by returning a structured entry)
         insns = s.call("disassemble", address=addr, size=32, max_insns=5)
         self.assertIsInstance(insns, list)
         self.assertGreaterEqual(len(insns), 1)
         self.assertIn("address", insns[0])
 
-        # Debugger status
+        # Debugger: attach, set hardware write watchpoint, trigger write, verify hit, detach
         st = s.call("debug_status")
         self.assertFalse(st["attached"])
         self.assertEqual(st["breakpoints"], [])
+        att = s.call("debug_attach")
+        self.assertTrue(att["attached"])
+        wp = s.call("set_watchpoint", address=addr, access="write", size=4)
+        self.assertTrue(wp["watchpoint_set"])
+        s.call("sample_change", command="damage")
+        _t.sleep(0.15)
+        hits = s.call("debug_hits")
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertEqual(hits[0]["watch_address"], addr)
+        self.assertEqual(hits[0]["kind"], "hw_write")
+        # Disassemble at the captured instruction pointer and set an INT3 breakpoint there
+        code_addr = hits[0]["address"]
+        code_insns = s.call("disassemble", address=code_addr, size=32, max_insns=5)
+        self.assertGreaterEqual(len(code_insns), 1)
+        s.call("remove_watchpoint", address=addr)
+        bp = s.call("set_breakpoint", address=code_addr)
+        self.assertTrue(bp["breakpoint_set"])
+        s.call("sample_change", command="damage")
+        _t.sleep(0.15)
+        bp_hits = [h for h in s.call("debug_hits") if h["kind"] == "breakpoint"]
+        self.assertGreaterEqual(len(bp_hits), 1)
+        self.assertEqual(bp_hits[0]["address"], code_addr)
+        s.call("remove_breakpoint", address=code_addr)
+        s.call("debug_detach")
+        self.assertFalse(s.call("debug_status")["attached"])
+        # Target process must still be alive and responsive after debugger detach
+        self.assertEqual(s.call("sample_change", command="reset")["health"], 137)
 
 
 if __name__ == "__main__":

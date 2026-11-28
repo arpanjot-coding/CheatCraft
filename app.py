@@ -12,6 +12,7 @@ import ttkbootstrap as tb
 
 from backend import CONFIG, HOME, Session, start_bridge
 from instance import InstanceLock
+from memory import is_admin, relaunch_as_admin, system_max_address
 from storage import write_json
 from ui_state import DesktopView
 from version import VERSION
@@ -61,7 +62,8 @@ class App(DesktopView):
         self.kind = tk.StringVar(value="int32")
         self.value = tk.StringVar(value="")
         self.start = tk.StringVar(value="0x0")
-        self.end = tk.StringVar(value="0x7fffffff0000")
+        self.end = tk.StringVar(value=hex(system_max_address()))
+        self.budget_mb = tk.StringVar(value="0")
         self.status = tk.StringVar(value="Ready · Select a process to begin")
         self.target = tk.StringVar(value="No process attached")
         self.snapshot = tk.StringVar(value="baseline")
@@ -69,7 +71,12 @@ class App(DesktopView):
         self.label = tk.StringVar(value="value")
         self.write_value = tk.StringVar(value="")
         self.disasm_addr = tk.StringVar(value="")
+        self.patch_hex = tk.StringVar(value="")
+        self.wp_addr = tk.StringVar(value="")
         self.debug_status_var = tk.StringVar(value="Debugger: Detached")
+        self.priv_badge = tk.StringVar(
+            value="Admin · SeDebugPrivilege" if is_admin() else "Standard User"
+        )
         self.refine_mode = tk.StringVar(value="equal")
         self.process_filter = tk.StringVar()
         self.build()
@@ -189,7 +196,10 @@ class App(DesktopView):
                 args["mode"] = self.refine_mode.get()
             if not refine:
                 args.update(
-                    kind=self.kind.get(), start=int(self.start.get(), 0), end=int(self.end.get(), 0)
+                    kind=self.kind.get(),
+                    start=int(self.start.get(), 0),
+                    end=int(self.end.get(), 0),
+                    budget_mb=int(self.budget_mb.get().strip() or "0"),
                 )
 
             def done(result):
@@ -297,9 +307,122 @@ class App(DesktopView):
         if not addr:
             self.show_error("Select a breakpoint or enter an address to remove.")
             return
-        self.run("remove_breakpoint",
-                 lambda r: self.status.set(f"Breakpoint removed at {r['address']}"),
-                 address=addr)
+        self.run(
+            "remove_breakpoint",
+            lambda r: self.status.set(f"Breakpoint removed at {r['address']}"),
+            address=addr,
+        )
+
+    def elevate(self):
+        if is_admin():
+            self.status.set("Already running as Administrator.")
+            return
+        if relaunch_as_admin():
+            self.close()
+        else:
+            self.show_error("Elevation was cancelled or blocked by UAC.")
+
+    def disassemble_selected(self, tree):
+        row = self.selected(tree)
+        if not row:
+            return
+        self.disasm_addr.set(row["address"])
+        self.navigate("disasm")
+        self.disassemble()
+
+    def nop_instruction(self):
+        row = self.selected(self.disasm_table)
+        if not row or not row.get("bytes"):
+            self.show_error("Select a disassembled instruction to NOP.")
+            return
+        n_bytes = len(bytes.fromhex(row["bytes"]))
+        if n_bytes <= 0:
+            return
+        nops = " ".join(["90"] * n_bytes)
+        self.run(
+            "write_bytes",
+            lambda r: (
+                self.status.set(f"Patched {r['bytes_written']} NOP bytes at {r['address']}"),
+                self.disassemble(),
+            ),
+            address=row["address"],
+            hex_bytes=nops,
+        )
+
+    def patch_bytes(self):
+        row = self.selected(self.disasm_table)
+        addr = row["address"] if row else self.disasm_addr.get().strip()
+        hx = self.patch_hex.get().strip()
+        if not addr or not hx:
+            self.show_error("Select an instruction (or enter an address) and hex bytes to patch.")
+            return
+        self.run(
+            "write_bytes",
+            lambda r: (
+                self.status.set(f"Patched {r['bytes_written']} bytes at {r['address']}"),
+                self.disassemble(),
+            ),
+            address=addr,
+            hex_bytes=hx,
+        )
+
+    def watch_writes(self):
+        addr, kind, _ = self._target_watch_addr_kind()
+        if not addr:
+            addr = self.wp_addr.get().strip()
+        if not addr:
+            self.show_error("Select a watch or enter a data address to watch writes.")
+            return
+        size = 8 if kind == "int64" or kind == "float64" else 4
+        self.wp_addr.set(addr)
+        self.navigate("disasm")
+
+        def after_wp(r):
+            self.status.set(f"Watching writes to {r['address']} on {r['slot']}")
+
+        if self.last_view and self.last_view.get("debug", {}).get("attached"):
+            self.run("set_watchpoint", after_wp, address=addr, access="write", size=size)
+        else:
+            def attach_then_wp(_):
+                self.root.after(
+                    50,
+                    lambda: self.run(
+                        "set_watchpoint", after_wp, address=addr, access="write", size=size
+                    ),
+                )
+
+            self.run("debug_attach", attach_then_wp)
+
+    def set_wp(self):
+        addr = self.wp_addr.get().strip()
+        if not addr:
+            self.show_error("Enter a hexadecimal data address (e.g. 0x...) to watch.")
+            return
+        self.run(
+            "set_watchpoint",
+            lambda r: self.status.set(f"Hardware watchpoint {r['slot']} set at {r['address']}"),
+            address=addr,
+            access="write",
+            size=4,
+        )
+
+    def remove_wp(self):
+        row = self.selected(self.wp_table)
+        addr = row["address"] if row else self.wp_addr.get().strip()
+        if not addr:
+            self.show_error("Select a watchpoint or enter an address to remove.")
+            return
+        self.run(
+            "remove_watchpoint",
+            lambda r: self.status.set(f"Watchpoint removed from {r['address']}"),
+            address=addr,
+        )
+
+    def inspect_hit(self, event=None):
+        row = self.selected(self.hits_table)
+        if row and row.get("address"):
+            self.disasm_addr.set(row["address"])
+            self.disassemble()
 
     def captured(self, result):
         self.status.set(f"Captured {len(result['values'])} watched values as {self.snapshot.get()}")

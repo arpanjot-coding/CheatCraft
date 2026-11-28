@@ -126,13 +126,23 @@ class DesktopView:
         self.target.set(f"{s['name']}  /  PID {pid}" if pid else "No target attached")
         self.target_detail.set(
             (
-                "Read/write process handle · local MCP available"
+                (
+                    "Read/write process handle · local MCP available"
+                    if s.get("can_write", True)
+                    else "Read-only handle (elevate as Admin to write) · local MCP available"
+                )
                 if s["alive"]
                 else "Target exited. Attach a running process to continue."
             )
             if pid
             else "Filter by process name or PID, then choose a process"
         )
+        if s.get("is_admin"):
+            self.priv_badge.set(
+                "Admin · SeDebugPrivilege" if s.get("debug_privilege") else "Admin"
+            )
+        else:
+            self.priv_badge.set("Standard User")
         self.metrics[0].set(f"{s['matches']:,}" if s["scan"] else "—")
         self.metrics[1].set(str(len(view["watches"])))
         scan = s.get("scan")
@@ -147,16 +157,20 @@ class DesktopView:
         dbg = view.get("debug", {})
         if dbg.get("attached"):
             self.debug_status_var.set(
-                f"Debugger: Attached ({len(dbg.get('breakpoints', []))} BPs, {dbg.get('hit_count', 0)} hits)"
+                f"Debugger: Attached ({len(dbg.get('breakpoints', []))} BPs, "
+                f"{len(dbg.get('watchpoints', []))} WPs, {dbg.get('hit_count', 0)} hits)"
             )
         else:
             self.debug_status_var.set("Debugger: Detached")
+        self.fill(self.wp_table, dbg.get("watchpoints", []))
         self.fill(self.bp_table, [{"address": a} for a in dbg.get("breakpoints", [])])
         self.fill(
             self.hits_table,
             [
                 {
                     "address": h["address"],
+                    "watch_address": h.get("watch_address", ""),
+                    "kind": h.get("kind", "bp"),
                     "tid": h["tid"],
                     "time": time.strftime("%H:%M:%S", time.localtime(h["time"])),
                 }
@@ -192,11 +206,14 @@ class DesktopView:
             "scan": idle and alive,
             "refine": idle and alive and bool(s["matches"]),
             "watch_selected": idle and alive and bool(self.results.selection()),
+            "disasm_result": idle and alive and bool(self.results.selection()),
             "watch_manual": idle and alive,
             "unwatch": idle and bool(self.watches.selection()),
             "write_watch": idle and alive and has_watch_target,
             "freeze_watch": idle and alive and has_watch_target,
             "unfreeze_watch": idle and alive and has_watch_target,
+            "watch_writes": idle and alive and has_watch_target,
+            "disasm_watch": idle and alive and bool(self.watches.selection()),
             "copy_result": bool(self.results.selection()),
             "copy_watch": bool(self.watches.selection()),
             "snapshot": idle and alive and bool(v["watches"]),
@@ -209,6 +226,11 @@ class DesktopView:
             "debug_detach": idle and dbg_attached,
             "set_bp": idle and alive and dbg_attached,
             "remove_bp": idle and dbg_attached,
+            "set_wp": idle and alive and dbg_attached,
+            "remove_wp": idle and dbg_attached,
+            "nop_insn": idle and alive and bool(self.disasm_table.selection()),
+            "patch_bytes": idle and alive,
+            "elevate": not s.get("is_admin", False) and not self.closing,
             "refresh": idle,
             "export": idle,
             "cancel": self.scan_state.get("active", False) and not self.closing,

@@ -23,7 +23,7 @@ async def check_server(executable, config, expected_pid, allocation=None):
         async with ClientSession(read, write) as client:
             await client.initialize()
             tools = await client.list_tools()
-            assert len(tools.tools) == 10
+            assert len(tools.tools) == 24
             result = await client.call_tool("session_status", {})
             assert not result.isError
             import json
