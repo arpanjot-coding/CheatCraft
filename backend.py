@@ -1,4 +1,5 @@
 import copy
+import ctypes as C
 import json
 import os
 import secrets
@@ -6,8 +7,9 @@ import struct
 import sys
 import threading
 import time
+from ctypes import wintypes as W
 from multiprocessing import AuthenticationError
-from multiprocessing.connection import Client, Listener
+from multiprocessing.connection import BUFSIZE, Client, Listener, PipeListener
 from pathlib import Path
 
 import psutil
@@ -503,10 +505,92 @@ class Session:
             self.process.close()
 
 
+class _SECURITY_ATTRIBUTES(C.Structure):
+    _fields_ = [
+        ("nLength", W.DWORD),
+        ("lpSecurityDescriptor", C.c_void_p),
+        ("bInheritHandle", W.BOOL),
+    ]
+
+
+def _make_user_pipe_security():
+    """Build SECURITY_ATTRIBUTES allowing current user (Medium+ integrity), Admins & SYSTEM."""
+    adv = C.WinDLL("advapi32", use_last_error=True)
+    k32 = C.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = W.HANDLE
+    k32.CloseHandle.argtypes = [W.HANDLE]
+    k32.LocalFree.argtypes = [C.c_void_p]
+    adv.OpenProcessToken.argtypes = [W.HANDLE, W.DWORD, C.POINTER(W.HANDLE)]
+    adv.OpenProcessToken.restype = W.BOOL
+    adv.GetTokenInformation.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD, C.POINTER(W.DWORD)]
+    adv.GetTokenInformation.restype = W.BOOL
+    adv.ConvertSidToStringSidW.argtypes = [C.c_void_p, C.POINTER(W.LPWSTR)]
+    adv.ConvertSidToStringSidW.restype = W.BOOL
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        W.LPCWSTR, W.DWORD, C.POINTER(C.c_void_p), C.c_void_p
+    ]
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = W.BOOL
+
+    tok = W.HANDLE()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, C.byref(tok)):
+        return None, None
+    try:
+        sz = W.DWORD(0)
+        adv.GetTokenInformation(tok, 1, None, 0, C.byref(sz))
+        buf = (C.c_ubyte * sz.value)()
+        if not adv.GetTokenInformation(tok, 1, buf, sz, C.byref(sz)):
+            return None, None
+        psid = C.c_void_p.from_buffer(buf)
+        sid_str = W.LPWSTR()
+        if not adv.ConvertSidToStringSidW(psid, C.byref(sid_str)):
+            return None, None
+        try:
+            sddl = f"D:(A;;GA;;;{sid_str.value})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;ME)"
+        finally:
+            k32.LocalFree(sid_str)
+        sd = C.c_void_p()
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, C.byref(sd), None):
+            return None, None
+        sa = _SECURITY_ATTRIBUTES(C.sizeof(_SECURITY_ATTRIBUTES), sd, False)
+        return sa, sd
+    finally:
+        k32.CloseHandle(tok)
+
+
+class _UserPipeListener(PipeListener):
+    """Named pipe listener accessible to same-user non-elevated MCP clients when elevated."""
+
+    def __init__(self, address, backlog=None):
+        self._sa, self._sd = _make_user_pipe_security()
+        self._k32 = C.WinDLL("kernel32", use_last_error=True)
+        self._k32.CreateNamedPipeW.argtypes = [
+            W.LPCWSTR, W.DWORD, W.DWORD, W.DWORD, W.DWORD, W.DWORD, W.DWORD, C.c_void_p
+        ]
+        self._k32.CreateNamedPipeW.restype = W.HANDLE
+        super().__init__(address, backlog)
+
+    def _new_handle(self, first=False):
+        if self._sa is None:
+            return super()._new_handle(first=first)
+        flags = 0x40000003  # PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+        if first:
+            flags |= 0x00080000  # FILE_FLAG_FIRST_PIPE_INSTANCE
+        mode = 0x00000006  # PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT
+        handle = self._k32.CreateNamedPipeW(
+            self._address, flags, mode, 255, BUFSIZE, BUFSIZE, 0, C.byref(self._sa)
+        )
+        invalid = C.c_void_p(-1).value
+        if handle == invalid or not handle:
+            raise C.WinError(C.get_last_error())
+        return handle
+
+
 def start_bridge(session, config_path=CONFIG):
     key = secrets.token_bytes(32)
     pipe = r"\\.\pipe\CheatCraft-" + secrets.token_hex(12)
-    listener = Listener(pipe, family="AF_PIPE", authkey=key)
+    listener = Listener.__new__(Listener)
+    listener._listener = _UserPipeListener(pipe, 1)
+    listener._authkey = key
     try:
         write_json(config_path, {"pipe": pipe, "key": key.hex()})
     except Exception:
@@ -514,6 +598,7 @@ def start_bridge(session, config_path=CONFIG):
         raise
     allowed = {
         "status",
+        "processes",
         "scan",
         "refine",
         "watch",

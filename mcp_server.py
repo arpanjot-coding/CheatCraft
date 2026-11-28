@@ -17,6 +17,12 @@ def session_status() -> dict:
 
 
 @mcp.tool()
+def list_processes() -> list:
+    """List running Windows processes (windowed apps first with their window titles)."""
+    return remote("processes")
+
+
+@mcp.tool()
 def search_memory(
     kind: str, value: str, start: int = 0, end: int = 0x7FFFFFFF0000, budget_mb: int = 0
 ) -> dict:

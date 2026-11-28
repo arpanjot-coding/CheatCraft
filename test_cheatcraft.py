@@ -307,7 +307,8 @@ class MemoryTests(unittest.TestCase):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertEqual(len(names), 24)
+                    self.assertEqual(len(names), 25)
+                    self.assertIn("list_processes", names)
                     self.assertIn("write_memory", names)
                     self.assertIn("write_bytes", names)
                     self.assertIn("freeze_memory", names)
