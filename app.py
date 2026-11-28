@@ -79,6 +79,7 @@ class App(DesktopView):
         )
         self.refine_mode = tk.StringVar(value="equal")
         self.process_filter = tk.StringVar()
+        self.apps_only = tk.BooleanVar(value=False)
         self.build()
         self.refresh_processes()
         self.root.after(100, self.drain)
@@ -150,14 +151,23 @@ class App(DesktopView):
 
     def refresh_processes(self):
         def done(rows):
-            self.proc_map = {f"{r['name']}  ·  {r['pid']}": r["pid"] for r in rows}
+            self.proc_map = {}
+            for r in rows:
+                base = f"{r['name'] or '<system>'}  ·  {r['pid']}"
+                label = f"★ {base}  —  {r['title'][:45]}" if r.get("title") else base
+                self.proc_map[label] = r["pid"]
             self.filter_processes()
 
         self.run("processes", done)
 
     def filter_processes(self):
         query = self.process_filter.get().strip().lower()
-        self.process_box["values"] = [name for name in self.proc_map if query in name.lower()]
+        only_apps = self.apps_only.get()
+        self.process_box["values"] = [
+            name
+            for name in self.proc_map
+            if query in name.lower() and (not only_apps or name.startswith("★ "))
+        ]
         self.update_controls()
 
     def cancel_scan(self):

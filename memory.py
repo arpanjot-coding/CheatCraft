@@ -13,6 +13,7 @@ import psutil
 TYPES = {"int32": "i", "uint32": "I", "int64": "q", "float32": "f", "float64": "d"}
 
 k = C.WinDLL("kernel32", use_last_error=True)
+u32 = C.WinDLL("user32", use_last_error=True)
 adv = C.WinDLL("advapi32", use_last_error=True)
 shell32 = C.WinDLL("shell32", use_last_error=True)
 
@@ -214,10 +215,44 @@ def disassemble_bytes(data: bytes, base_address: int, max_insns: int = 100) -> l
     return result
 
 
+def _window_titles() -> dict[int, str]:
+    """Map PID -> visible top-level window title."""
+    titles: dict[int, str] = {}
+    cb_type = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+    def enum_cb(hwnd, _lparam):
+        if u32.IsWindowVisible(hwnd):
+            length = u32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = C.create_unicode_buffer(length + 1)
+                u32.GetWindowTextW(hwnd, buf, length + 1)
+                text = buf.value.strip()
+                if text:
+                    pid = W.DWORD()
+                    u32.GetWindowThreadProcessId(hwnd, C.byref(pid))
+                    if pid.value and pid.value not in titles:
+                        titles[pid.value] = text
+        return True
+
+    try:
+        u32.EnumWindows(cb_type(enum_cb), 0)
+    except Exception:
+        pass
+    return titles
+
+
 def processes():
+    titles = _window_titles()
+    rows = []
+    for p in psutil.process_iter(["pid", "name"]):
+        info = p.info
+        pid = info["pid"]
+        name = info.get("name") or ""
+        title = titles.get(pid, "")
+        rows.append({"pid": pid, "name": name, "title": title})
     return sorted(
-        [p.info for p in psutil.process_iter(["pid", "name"])],
-        key=lambda p: (p["name"] or "").lower(),
+        rows,
+        key=lambda r: (0 if r["title"] else (1 if r["name"] else 2), r["name"].lower(), r["pid"]),
     )
 
 
